@@ -7,6 +7,12 @@
 # the job is a monthly batch the client polls for, not a live request. The wrangler
 # schema no longer accepts vcpu, memory_mib or instance_inactivity_timeout_seconds,
 # so those three fields are gone. Nothing may be raised without asking the owner first.
+#
+# 21 Dec: the export block below is the documented Durable Object Container shape.
+# The worker entry point no longer imports Container from cloudflare:workers - it
+# exports a DurableObject subclass and the container is attached to it here, which
+# is what [exports.SolveContainer] declares. [[migrations]] is gone with it: the
+# exports block carries the storage declaration instead.
 
 name = "resus-rota-engine"
 main = "worker.js"
@@ -22,6 +28,6 @@ instance_type = "basic"
 name = "SOLVE"
 class_name = "SolveContainer"
 
-[[migrations]]
-tag = "v1"
-new_sqlite_classes = ["SolveContainer"]
+[exports.SolveContainer]
+type = "durable-object"
+storage = "sqlite"

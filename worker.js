@@ -31,7 +31,13 @@ export class SolveContainer extends DurableObject {
 
   async fetch(request) {
     const port = await this.port();
-    return port.fetch(request);
+    // The container port speaks HTTP only: "Connecting to a container using HTTPS is
+    // not currently supported; use HTTP instead. TLS is unnecessary anyway, as the
+    // connection is already secure by default." So the scheme is rewritten before the
+    // request is handed to the port, and everything else about it is left alone.
+    const url = new URL(request.url);
+    url.protocol = 'http:';
+    return port.fetch(new Request(url.toString(), request));
   }
 }
 

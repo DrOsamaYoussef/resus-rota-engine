@@ -1,0 +1,243 @@
+{
+ "config": {
+  "id": "example-department",
+  "name": "Emergency Department",
+  "hospital": "Example Hospital",
+  "weekendDays": [
+   5,
+   6
+  ],
+  "coverage": {
+   "1": [
+    "A",
+    "A*",
+    "B*",
+    "C"
+   ],
+   "2": [
+    "A",
+    "A*",
+    "B*",
+    "C"
+   ],
+   "3": [
+    "A",
+    "A*",
+    "B*",
+    "C"
+   ],
+   "4": [
+    "A",
+    "A*",
+    "B*",
+    "C"
+   ],
+   "5": [
+    "A",
+    "A*",
+    "B*",
+    "C"
+   ],
+   "6": [
+    "A",
+    "A*",
+    "B*",
+    "C"
+   ],
+   "7": [
+    "A",
+    "A",
+    "B",
+    "B*",
+    "C"
+   ]
+  },
+  "shiftCodes": [
+   {
+    "code": "A",
+    "label": "Morning",
+    "start": "07:00",
+    "end": "15:00"
+   },
+   {
+    "code": "A*",
+    "label": "Late morning",
+    "start": "11:00",
+    "end": "19:00"
+   },
+   {
+    "code": "B",
+    "label": "Evening",
+    "start": "15:00",
+    "end": "23:00"
+   },
+   {
+    "code": "B*",
+    "label": "Late evening",
+    "start": "19:00",
+    "end": "03:00"
+   },
+   {
+    "code": "C",
+    "label": "Night",
+    "start": "23:00",
+    "end": "07:00"
+   }
+  ],
+  "rules": {
+   "maxConsecutiveShifts": 5,
+   "maxConsecutiveNights": 4,
+   "minRestHours": 11,
+   "noBackwardShiftWithoutDayOff": true,
+   "targetTolerance": 0,
+   "blockTarget": 3
+  },
+  "doctors": [
+   {
+    "id": "d1",
+    "name": "Dr. Layla Haddad",
+    "role": "Consultant",
+    "targetShifts": 15,
+    "allowedCodes": [
+     "A"
+    ],
+    "preferredCodes": [
+     "A"
+    ],
+    "worksWeekends": false,
+    "pins": [
+     {
+      "date": "2027-01-03",
+      "code": "A"
+     },
+     {
+      "date": "2027-01-10",
+      "code": "A"
+     },
+     {
+      "date": "2027-01-17",
+      "code": "A"
+     },
+     {
+      "date": "2027-01-24",
+      "code": "A"
+     },
+     {
+      "date": "2027-01-31",
+      "code": "A"
+     }
+    ]
+   },
+   {
+    "id": "d2",
+    "name": "Dr. Omar Farouk",
+    "targetShifts": 15,
+    "allowedCodes": [
+     "A",
+     "A*",
+     "B*",
+     "C"
+    ],
+    "preferredCodes": [
+     "C"
+    ],
+    "role": "Specialist"
+   },
+   {
+    "id": "d3",
+    "name": "Dr. Samir Khoury",
+    "targetShifts": 15,
+    "allowedCodes": [
+     "A",
+     "A*",
+     "B",
+     "B*",
+     "C"
+    ],
+    "role": "Registrar"
+   },
+   {
+    "id": "d4",
+    "name": "Dr. Nadia Aziz",
+    "targetShifts": 15,
+    "allowedCodes": [
+     "A",
+     "A*",
+     "B",
+     "B*",
+     "C"
+    ],
+    "preferredCodes": [
+     "B*"
+    ],
+    "role": "Resident"
+   },
+   {
+    "id": "d5",
+    "name": "Dr. Karim Mansour",
+    "targetShifts": 14,
+    "allowedCodes": [
+     "A",
+     "A*",
+     "B",
+     "B*",
+     "C"
+    ],
+    "role": "Specialist"
+   },
+   {
+    "id": "d6",
+    "name": "Dr. Rana Habib",
+    "targetShifts": 14,
+    "allowedCodes": [
+     "A",
+     "A*",
+     "B",
+     "B*",
+     "C"
+    ],
+    "preferredCodes": [
+     "A*"
+    ],
+    "role": "Registrar"
+   },
+   {
+    "id": "d7",
+    "name": "Dr. Yusuf Barakat",
+    "targetShifts": 14,
+    "allowedCodes": [
+     "A",
+     "A*",
+     "B",
+     "B*",
+     "C"
+    ],
+    "role": "Resident"
+   },
+   {
+    "id": "d8",
+    "name": "Dr. Dina Saleh",
+    "targetShifts": 14,
+    "allowedCodes": [
+     "A",
+     "A*",
+     "B",
+     "B*",
+     "C"
+    ],
+    "role": "Consultant"
+   },
+   {
+    "id": "n9",
+    "name": "Dr. Hana Zayed",
+    "role": "Registrar",
+    "targetShifts": 13
+   }
+  ],
+  "headName": "Dr. Salma Al-Rashid",
+  "headTitle": "Head of Department"
+ },
+ "year": 2027,
+ "month": 1,
+ "seed": 202701
+}

@@ -1,0 +1,28 @@
+# Deployed by Workers Builds, Cloudflare's own build service, connected to this
+# repository: it builds the Dockerfile below in Cloudflare's environment and
+# publishes the image to Cloudflare's registry, so no machine of ours needs
+# Docker and no external registry is involved.
+#
+# Sizing, approved by the owner: 1 vCPU, 512 MiB. Nothing may be raised without
+# asking him first.
+
+name = "resus-rota-engine"
+main = "worker.js"
+compatibility_date = "2026-12-20"
+
+[[containers]]
+class_name = "SolveContainer"
+image = "./Dockerfile"
+max_instances = 2
+instance_type = "custom"
+vcpu = 1
+memory_mib = 512
+instance_inactivity_timeout_seconds = 60
+
+[[durable_objects.bindings]]
+name = "SOLVE"
+class_name = "SolveContainer"
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["SolveContainer"]

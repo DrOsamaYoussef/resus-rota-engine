@@ -18,6 +18,8 @@
 import { DurableObject } from 'cloudflare:workers';
 
 const PORT = 8788;
+const READY_BUDGET_MS = 30000;
+const READY_POLL_MS = 500;
 
 export class SolveContainer extends DurableObject {
   async port() {
@@ -26,7 +28,30 @@ export class SolveContainer extends DurableObject {
     if (!container.running) {
       container.start({ image: container.images.base, enableInternet: false });
     }
-    return container.getTcpPort(PORT);
+    const port = container.getTcpPort(PORT);
+    await this.waitUntilListening(port);
+    return port;
+  }
+
+  // A container that has just been started is not listening yet: the first
+  // request after idle threw "The container is not listening in the TCP address
+  // 10.0.0.1:8788" and every request after it succeeded. The probe below gives
+  // the container up to READY_BUDGET_MS to open the port. It only reads /health,
+  // so a real request is never sent twice; if the budget runs out the port is
+  // still returned and the caller's own request reports the failure.
+  async waitUntilListening(port) {
+    const deadline = Date.now() + READY_BUDGET_MS;
+    for (;;) {
+      try {
+        const probe = await port.fetch(new Request(`http://container/health`));
+        await probe.text();
+        if (probe.ok) return true;
+      } catch (error) {
+        // not listening yet
+      }
+      if (Date.now() >= deadline) return false;
+      await new Promise((resolve) => setTimeout(resolve, READY_POLL_MS));
+    }
   }
 
   async fetch(request) {

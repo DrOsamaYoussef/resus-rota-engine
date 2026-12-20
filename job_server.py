@@ -25,6 +25,10 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import cpsat_engine
 
+# Bumped by hand when the engine image changes, so /health can prove which image
+# is actually running. 21 Dec: added to prove the Workers Builds image route.
+ENGINE_REVISION = 'rev-2026-12-21-a'
+
 JOBS = {}
 JOBS_LOCK = threading.Lock()
 JOB_TTL_SECONDS = 600
@@ -80,7 +84,8 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):  # noqa: N802 - the stdlib names these
         _prune()
         if self.path == '/health':
-            self._send(200, {'ok': True, 'solver': cpsat_engine.__name__})
+            self._send(200, {'ok': True, 'solver': cpsat_engine.__name__,
+                             'imageRevision': ENGINE_REVISION})
             return
         if self.path.startswith('/solve/'):
             job_id = self.path.split('/solve/', 1)[1]

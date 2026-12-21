@@ -18,6 +18,16 @@ name = "resus-rota-engine"
 main = "worker.js"
 compatibility_date = "2026-12-20"
 
+# 21 Dec 21:30, integrator: the engine gets a name inside the owner's own zone.
+# The site is reached at rota.resuspass.com and works on his network; the engine
+# on *.workers.dev is not reached from there at all, so the app falls back to its
+# offline scaffold and builds a short month. A custom domain on the same zone
+# inherits the path that already works, costs nothing at this scale, and needs no
+# change to the engine's own routes: /health and /solve stay at the root.
+routes = [
+  { pattern = "engine.resuspass.com", custom_domain = true }
+]
+
 [[containers]]
 class_name = "SolveContainer"
 image = "./Dockerfile"
@@ -31,3 +41,4 @@ class_name = "SolveContainer"
 [exports.SolveContainer]
 type = "durable-object"
 storage = "sqlite"
+

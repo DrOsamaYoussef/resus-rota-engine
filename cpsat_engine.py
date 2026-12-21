@@ -582,6 +582,18 @@ def _solve_once(config, year, month, time_limit=60.0, seed=None,
         # rule 11: the engine does not relax or add of its own accord). The
         # validator measures it and the month screen shows it.
 
+    # A doctor's days already worked are hard (rule 27), so a month may find him
+    # above his number whatever the card says. That excess is his overtime by rule
+    # 69 - he was forced to work it - so the ceiling rises by exactly the pins that
+    # put him there, and by nothing else.
+    pinned = {}
+    pinned_outside = {}
+    for item in fixed_list:
+        i = doc_index[item['doctorId']]
+        pinned[i] = pinned.get(i, 0) + 1
+        if card['mode'] == 'days' and item['date'] not in card_days:
+            pinned_outside[i] = pinned_outside.get(i, 0) + 1
+
     short = {}
     over = {}
     ot_cap = {}
@@ -598,6 +610,7 @@ def _solve_once(config, year, month, time_limit=60.0, seed=None,
             cap = n_days
         else:
             cap = 0
+        cap = max(cap, pinned.get(i, 0) - target)
         ot_cap[i] = cap
         s = m.NewIntVar(0, target, f'short_{i}')
         o = m.NewIntVar(0, cap, f'over_{i}')
@@ -613,7 +626,7 @@ def _solve_once(config, year, month, time_limit=60.0, seed=None,
             outside = [x[i, d, c] for d, ds in enumerate(dates) if ds not in card_days
                        for c in set(posts[d]) if (i, d, c) in x]
             if outside:
-                m.Add(sum(outside) <= target)
+                m.Add(sum(outside) <= max(target, pinned_outside.get(i, 0)))
 
     nights = {}
     for i in range(D):
@@ -934,4 +947,3 @@ if __name__ == '__main__':
     print(json.dumps({k: v for k, v in result.items() if k != 'assignments'},
                      indent=2))
     json.dump(result, open(f'/tmp/cpsat_{year}_{month}.json', 'w'), indent=1)
-

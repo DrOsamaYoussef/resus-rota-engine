@@ -74,19 +74,25 @@ export class SolveContainer extends DurableObject {
     const container = this.ctx.container;
     if (!container) return null;
     if (!container.running) {
+      // Start it and answer at once. Waiting here would hold the client silent for
+      // the whole ready budget before telling it anything; a container that is not
+      // running is a fact we already have, so the client hears "waking" in
+      // milliseconds and can retry with its own timing. The next request finds it
+      // running and waits for the port under the budget below.
       container.start({ image: container.images.base, enableInternet: false });
+      return null;
     }
     const port = container.getTcpPort(PORT);
     const ready = await this.waitUntilListening(port);
     return ready ? port : null;
   }
 
-  // A container that has just been started is not listening yet: the first
+  // A container that is running is not necessarily listening yet: the first
   // request after idle threw "The container is not listening in the TCP address
-  // 10.0.0.1:8788" and every request after it succeeded. The probe below gives
-  // the container up to READY_BUDGET_MS to open the port. It only reads /health,
-  // so a real request is never sent twice; if the budget runs out the port is
-  // still returned and the caller's own request reports the failure.
+  // 10.0.0.1:8788" and every request after it succeeded. The probe below gives a
+  // running container up to READY_BUDGET_MS to open the port, and returns null
+  // when it does not, so the caller answers 503 instead of throwing. It only
+  // reads /health, so a real request is never sent twice.
   async waitUntilListening(port) {
     const deadline = Date.now() + READY_BUDGET_MS;
     for (;;) {

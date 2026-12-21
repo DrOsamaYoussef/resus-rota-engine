@@ -42,7 +42,7 @@ import cpsat_engine
 
 # Bumped by hand when the engine image changes, so /health can prove which image
 # is actually running. 21 Dec: added to prove the Workers Builds image route.
-ENGINE_REVISION = 'rev-2026-12-21-c'
+ENGINE_REVISION = 'rev-2026-12-21-d'
 
 JOBS = {}
 JOBS_LOCK = threading.Lock()

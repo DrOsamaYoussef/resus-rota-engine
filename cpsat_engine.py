@@ -136,7 +136,8 @@ def plan_surplus(config, year, month, surplus):
     cover_total = sum(len(day) for day in covers)
     S = capacity - cover_total
     empty = {'slots': [], 'unplaced': 0, 'perDay': {}, 'perCode': {},
-             'gap': {'days': 0, 'shifts': 0}, 'planned': 0}
+             'gap': {'days': 0, 'shifts': 0}, 'planned': 0,
+             'orderRows': [], 'fallback': 0, 'weekdays': {}}
     if not surplus or S <= 0:
         return empty
     dist = []
@@ -156,8 +157,9 @@ def plan_surplus(config, year, month, surplus):
         if not isinstance(weekday, int) or not 1 <= weekday <= 7:
             raise ValueError('surplus.order weekday must be 1 (Monday) to 7 (Sunday)')
     slots = []
+    row_placed = [0] * len(order)
     # First pass: the order, top to bottom, earliest matching day first.
-    for row in order:
+    for position, row in enumerate(order):
         if len(slots) >= S:
             break
         code = row['code']
@@ -171,7 +173,9 @@ def plan_surplus(config, year, month, surplus):
             if code not in covers[d]:
                 continue
             slots.append((d, code))
+            row_placed[position] += 1
     # Second pass: the days left, thinnest cover first, each day's own first code.
+    fallback = 0
     if len(slots) < S:
         taken = {d for d, _ in slots}
         ranked = sorted(range(n_days),
@@ -186,6 +190,7 @@ def plan_surplus(config, year, month, surplus):
             if code not in dist:
                 continue
             slots.append((d, code))
+            fallback += 1
     per_day = {}
     per_code = {}
     for d, code in slots:
@@ -197,7 +202,13 @@ def plan_surplus(config, year, month, surplus):
             'perCode': per_code,
             'gap': {'days': max(day_counts) - min(day_counts),
                     'shifts': max(shift_counts) - min(shift_counts)},
-            'planned': S}
+            'planned': S,
+            'orderRows': [{'row': i + 1, 'code': row['code'],
+                           'weekday': row['weekday'], 'placed': row_placed[i]}
+                          for i, row in enumerate(order)],
+            'fallback': fallback,
+            'weekdays': {dates[d]: datetime.date(year, month, d + 1).isoweekday()
+                         for d, _ in slots}}
 
 
 def solve(config, year, month, time_limit=60.0, seed=None,
@@ -460,6 +471,9 @@ def solve(config, year, month, time_limit=60.0, seed=None,
         'surplusPerCode': plan['perCode'],
         'surplusUnplaced': plan['unplaced'],
         'surplusFairnessGap': plan['gap'],
+        'surplusOrder': plan['orderRows'],
+        'surplusFallback': plan['fallback'],
+        'surplusWeekdays': plan['weekdays'],
         'objective': None,
     }
     if status in (cp_model.OPTIMAL, cp_model.FEASIBLE):

@@ -19,6 +19,13 @@ in that order (weekday 1 = Monday to 7 = Sunday), then on the thinnest-covered
 days, and the solver only decides who works them. Absent, no surplus is placed
 and the month is cover only.
 
+overtime is optional: {"days": [...]} or {"perDoctor": {doctorId: shifts}},
+never both, plus an acceptPercent that is carried and not read. It is the
+overtime card of rule 26 (setting S26): it adds capacity only when the doctors'
+numbers fall short of the cover, and a month that still cannot cover its posts
+comes back with those posts named in "uncovered" rather than with a doctor
+quietly past his number.
+
 fixedAssignments is optional. Omitted or empty, the solve is exactly what it was
 before the field existed. When present, every entry is hard: the month comes back
 containing it unchanged (rule 27 - the days already worked are not renegotiated)
@@ -42,7 +49,7 @@ import cpsat_engine
 
 # Bumped by hand when the engine image changes, so /health can prove which image
 # is actually running. 21 Dec: added to prove the Workers Builds image route.
-ENGINE_REVISION = 'rev-2026-12-21-d'
+ENGINE_REVISION = 'rev-2026-12-21-e'
 
 JOBS = {}
 JOBS_LOCK = threading.Lock()
@@ -67,8 +74,10 @@ def _run(job_id, payload):
         limit = float(payload.get('timeLimitSeconds') or 60.0)
         fixed = payload.get('fixedAssignments') or []
         surplus = payload.get('surplus') or {}
+        overtime = payload.get('overtime') or None
         result = cpsat_engine.solve(config, year, month, time_limit=limit,
-                                    seed=seed, fixed=fixed, surplus=surplus)
+                                    seed=seed, fixed=fixed, surplus=surplus,
+                                    overtime=overtime)
         if fixed and result.get('status') not in ('OPTIMAL', 'FEASIBLE'):
             # The fixed days are already checked against the cover, the doctor's
             # own codes and the weekend rule, so a month that cannot be built with
@@ -160,6 +169,16 @@ class Handler(BaseHTTPRequestHandler):
             payload['surplus'] = payload.get('surplus') or {}
             cpsat_engine.plan_surplus(payload['config'], int(payload['year']),
                                       int(payload['month']), payload['surplus'])
+            # A doctor's start date, his absence ranges and the overtime card are
+            # checked here too, so a card that names an unknown doctor or a day
+            # outside the month is a 400 naming it, not a job that fails a minute
+            # later.
+            cpsat_engine.normalize_availability(payload['config'],
+                                                int(payload['year']),
+                                                int(payload['month']))
+            payload['overtime'] = cpsat_engine.normalize_overtime(
+                payload['config'], int(payload['year']), int(payload['month']),
+                payload.get('overtime'))
         except Exception as error:  # noqa: BLE001
             self._send(400, {'error': f'bad request: {error}'})
             return
@@ -182,3 +201,4 @@ def main():
 
 if __name__ == '__main__':
     main()
+

@@ -9,7 +9,9 @@ status recorded with the month.
 
 Fixed assignments (optional, `fixed=`): {date, code, doctorId} entries the month
 must contain exactly as handed in - the days already worked, which rule 27 does
-not allow the engine to move. Omitted, the solve is exactly what it was before.
+not allow the engine to move. They are a record, not a request: a fixed post the
+day's cover does not ask for is added to the requirement, never refused.
+Omitted, the solve is exactly what it was before.
 
     python3 server/cpsat_engine.py config.json 2027 1 [--time-limit 60]
 """
@@ -44,10 +46,15 @@ def normalize_fixed(config, year, month, fixed):
 
     A fixed assignment is hard, not a preference: rule 27 says the days already
     worked stay exactly as they are, so the month must contain it untouched and
-    the solver builds the rest around it. Everything that can be contradicted
-    without solving is checked here, so the client is told which day, which
-    doctor and which rule is the problem instead of being handed an infeasible
-    month with no explanation.
+    the solver builds the rest around it. It is a record of what happened, not a
+    request, so it is never refused for being more than the cover asks or for
+    carrying a code that day's cover does not list: the rebuild takes the cover as
+    it stands and puts the record on top of it.
+
+    What is still refused is what would put a person somewhere he cannot be - an
+    unknown doctor, an unknown shift code, a day he is unavailable - and a doctor
+    fixed twice on one day with two different codes, which is a contradiction in
+    the record itself rather than a rule the month breaks.
     """
     if fixed is None:
         return []
@@ -60,7 +67,6 @@ def normalize_fixed(config, year, month, fixed):
     n_days = calendar.monthrange(year, month)[1]
     dates = [f'{year:04d}-{month:02d}-{d:02d}' for d in range(1, n_days + 1)]
     date_index = {ds: k for k, ds in enumerate(dates)}
-    cover = dict(zip(dates, day_cover(config, year, month, dates)))
     seen = {}
     out = []
     for position, item in enumerate(fixed):
@@ -77,8 +83,6 @@ def normalize_fixed(config, year, month, fixed):
             raise ValueError(f'{where}: unknown doctor {doc_id!r}')
         if code not in codes:
             raise ValueError(f'{where}: unknown shift code {code!r}')
-        if code not in cover[ds]:
-            raise ValueError(f'{where}: {code} is not on the cover that day')
         doc = doctors[doc_index[doc_id]]
         allowed = doc.get('allowedCodes') or []
         if allowed and code not in allowed:
@@ -97,15 +101,6 @@ def normalize_fixed(config, year, month, fixed):
             continue
         seen[key] = code
         out.append({'date': ds, 'code': code, 'doctorId': doc_id})
-    counts = {}
-    for item in out:
-        key = (item['date'], item['code'])
-        counts[key] = counts.get(key, 0) + 1
-    for (ds, code), count in counts.items():
-        need = cover[ds].count(code)
-        if count > need:
-            raise ValueError(f'{count} fixed assignments for {code} on {ds} '
-                             f'but the cover has {need}')
     return out
 
 
@@ -367,7 +362,7 @@ def normalize_previous_family(config, previous):
     return out
 
 
-def plan_surplus(config, year, month, surplus):
+def plan_surplus(config, year, month, surplus, extra=None):
     """Decide where the surplus posts go, before the solve.
 
     Rule 33 as amended: the surplus is capacity - cover, and the department's own
@@ -377,6 +372,11 @@ def plan_surplus(config, year, month, surplus):
     A code the department has not marked distributable never carries a surplus
     post, whatever the order says. A row whose weekday does not match, or whose
     code is not on that day's cover, is skipped rather than mis-placed.
+
+    `extra` is the posts a day already carries because a shift was worked that way
+    and is fixed (rule 27), keyed (day, code). They are part of the requirement, so
+    the surplus is capacity minus the cover minus those, and a fixed post is never
+    planned a second time as a surplus post.
     """
     codes = [c['code'] for c in config.get('shiftCodes', [])]
     code_order = {c: i for i, c in enumerate(codes)}
@@ -385,7 +385,8 @@ def plan_surplus(config, year, month, surplus):
     covers = day_cover(config, year, month, dates)
     capacity = month_capacity(config, year, month, dates)
     cover_total = sum(len(day) for day in covers)
-    S = capacity - cover_total
+    extra_total = sum((extra or {}).values())
+    S = capacity - cover_total - extra_total
     empty = {'slots': [], 'unplaced': 0, 'perDay': {}, 'perCode': {},
              'gap': {'days': 0, 'shifts': 0}, 'planned': 0,
              'orderRows': [], 'fallback': 0, 'weekdays': {}}
@@ -417,7 +418,11 @@ def plan_surplus(config, year, month, surplus):
     row_placed = [0] * len(order)
     per_day_count = {}
     per_code_count = {}
-    taken = set()
+    # A day and code that already carries a fixed post beyond the cover is not
+    # thin: it has one more body than the cover asks for, so a surplus post is
+    # never planned onto it.
+    extra_pairs = set((extra or {}))
+    taken = set(extra_pairs)
 
     def day_code(d):
         """The code an extra post takes when the day chooses for itself: the code
@@ -449,6 +454,8 @@ def plan_surplus(config, year, month, surplus):
             if datetime.date(year, month, d + 1).isoweekday() != row['weekday']:
                 continue
             if code not in covers[d]:
+                continue
+            if (d, code) in extra_pairs:
                 continue
             slots.append((d, code))
             row_placed[position] += 1
@@ -495,7 +502,7 @@ def plan_surplus(config, year, month, surplus):
             if len(slots) >= S:
                 break
             code = day_code(d)
-            if code is None:
+            if code is None or (d, code) in extra_pairs:
                 continue
             slots.append((d, code))
             per_day_count[d] = per_day_count.get(d, 0) + 1
@@ -543,9 +550,29 @@ def _solve_once(config, year, month, time_limit=60.0, seed=None,
     n_days = calendar.monthrange(year, month)[1]
     dates = [f'{year:04d}-{month:02d}-{d:02d}' for d in range(1, n_days + 1)]
     posts = day_cover(config, year, month, dates)
+    # Rule 27: the days already worked arrive as fixed assignments and are part of
+    # the month whether the cover asks for them or not. They are read here, before
+    # the model exists, so a day that carries a fixed post has room for it and a
+    # code the cover does not list still has a variable to sit in.
+    fixed_list = normalize_fixed(config, year, month, fixed)
+    date_index = {ds: k for k, ds in enumerate(dates)}
+    doc_index = {doc.get('id'): i for i, doc in enumerate(doctors)}
+    fixed_counts = {}
+    for item in fixed_list:
+        key = (date_index[item['date']], item['code'])
+        fixed_counts[key] = fixed_counts.get(key, 0) + 1
+    fixed_pairs = {(doc_index[item['doctorId']], date_index[item['date']],
+                    item['code']) for item in fixed_list}
     # The codes a day asks for, in a fixed order. set() over strings follows the
     # process hash seed, so the same request built a different month each run.
-    pcode = [sorted(set(day)) for day in posts]
+    pcode = [sorted(set(day) | {c for (d, c) in fixed_counts if d == k})
+             for k, day in enumerate(posts)]
+    # A fixed post the cover does not ask for is one more post that day: it raises
+    # the requirement and leaves the surplus smaller by exactly that much, so the
+    # same shift is never counted both as a record and as a surplus post.
+    fixed_over_cover = {key: count - posts[key[0]].count(key[1])
+                        for key, count in fixed_counts.items()
+                        if count > posts[key[0]].count(key[1])}
 
     # Rules 30 to 32: capacity is the sum of the numbers the doctors must achieve
     # (a joiner's number prorated over the days he is there, rule 68), requirement
@@ -558,7 +585,8 @@ def _solve_once(config, year, month, time_limit=60.0, seed=None,
                                           availability[doc.get('id')]['blocked'])
               for doc in doctors}
     capacity = sum(quotas.values())
-    requirement = sum(len(p) for p in posts)
+    requirement = (sum(len(p) for p in posts)
+                   + sum(fixed_over_cover.values()))
     gap = requirement - capacity
     card = normalize_overtime(config, year, month, overtime)
     carried_family = normalize_previous_family(config, previous_family)
@@ -601,7 +629,8 @@ def _solve_once(config, year, month, time_limit=60.0, seed=None,
     # absorb a per-day allowance is gone. cover_slack is the older mode that lets
     # the cover give a post away; it keeps its own variable and the service never
     # asks for it.
-    plan = plan_surplus(config, year, month, surplus)
+    plan = plan_surplus(config, year, month, surplus,
+                        extra=fixed_over_cover)
     planned = {}
     for d, code in plan['slots']:
         planned[(d, code)] = planned.get((d, code), 0) + 1
@@ -611,6 +640,11 @@ def _solve_once(config, year, month, time_limit=60.0, seed=None,
     for d in range(n_days):
         for c in pcode[d]:
             need = posts[d].count(c)
+            # A fixed record is one more post on top of the cover and the plan, and
+            # it is already inside the requirement, so it is added here exactly once
+            # and is never absorbed into a surplus slot.
+            target = (need + planned.get((d, c), 0)
+                      + fixed_over_cover.get((d, c), 0))
             holders = [x[i, d, c] for i in range(D) if (i, d, c) in x]
             if cover_slack:
                 # The cover may give (a post nobody fills) or take (a post put on
@@ -618,9 +652,9 @@ def _solve_once(config, year, month, time_limit=60.0, seed=None,
                 # month is short in, this reports the smallest set.
                 e = m.NewBoolVar(f'e_{d}_{c}')
                 extras[d, c] = e
-                g = m.NewIntVar(0, need, f'give_{d}_{c}')
+                g = m.NewIntVar(0, target, f'give_{d}_{c}')
                 give[d, c] = g
-                m.Add(sum(holders) + g - e == need)
+                m.Add(sum(holders) + g - e == target)
                 continue
             if allow_uncovered:
                 # Rule 32: the requirement is never lowered, so a post the month
@@ -628,11 +662,11 @@ def _solve_once(config, year, month, time_limit=60.0, seed=None,
                 # pushing a doctor past the number the head set. The slack costs
                 # more than an approved overtime shift, so it is used only when the
                 # card cannot reach the post.
-                u = m.NewIntVar(0, need + planned.get((d, c), 0), f'uncovered_{d}_{c}')
+                u = m.NewIntVar(0, target, f'uncovered_{d}_{c}')
                 uncovered[d, c] = u
-                m.Add(sum(holders) + u == need + planned.get((d, c), 0))
+                m.Add(sum(holders) + u == target)
             else:
-                m.Add(sum(holders) == need + planned.get((d, c), 0))
+                m.Add(sum(holders) == target)
 
     # A doctor's own restrictions: the codes he may work, and whether he works
     # weekends at all (rule 25).
@@ -642,23 +676,21 @@ def _solve_once(config, year, month, time_limit=60.0, seed=None,
         if allowed:
             for d in range(n_days):
                 for c in pcode[d]:
-                    if c not in allowed and (i, d, c) in x:
+                    if c not in allowed and (i, d, c) in x \
+                            and (i, d, c) not in fixed_pairs:
                         m.Add(x[i, d, c] == 0)
         if doc.get('worksWeekends') is False:
             for d in range(n_days):
                 if datetime.date(year, month, d + 1).isoweekday() in weekend_wd:
                     for c in pcode[d]:
-                        if (i, d, c) in x:
+                        if (i, d, c) in x and (i, d, c) not in fixed_pairs:
                             m.Add(x[i, d, c] == 0)
 
     # Fixed assignments (rule 27): the days already worked come back exactly as
-    # they were handed in. Hard constraints, not preferences - the validator has
-    # already refused anything that contradicts the cover, the doctor's own codes,
-    # the weekend rule or his unavailable days, so what is left is only the
-    # coupling with rest, run length and the numbers.
-    fixed_list = normalize_fixed(config, year, month, fixed)
-    date_index = {ds: k for k, ds in enumerate(dates)}
-    doc_index = {doc.get('id'): i for i, doc in enumerate(doctors)}
+    # they were handed in. Hard constraints, not preferences - the record is never
+    # zeroed by the doctor's own code list, the weekend rule or a start date, and
+    # it is never refused for exceeding the cover. What is left is the coupling
+    # with rest, run length and the numbers, which only a solve can see.
     for item in fixed_list:
         m.Add(x[doc_index[item['doctorId']], date_index[item['date']],
                 item['code']] == 1)
@@ -671,7 +703,7 @@ def _solve_once(config, year, month, time_limit=60.0, seed=None,
         for d, ds in enumerate(dates):
             if ds < info['start'] or ds in info['blocked']:
                 for c in pcode[d]:
-                    if (i, d, c) in x:
+                    if (i, d, c) in x and (i, d, c) not in fixed_pairs:
                         m.Add(x[i, d, c] == 0)
 
     for i in range(D):
@@ -830,7 +862,7 @@ def _solve_once(config, year, month, time_limit=60.0, seed=None,
     # one and force everyone else to zero.
     weekend_days = [d for d in range(n_days)
                     if datetime.date(year, month, d + 1).isoweekday() in weekend_wd]
-    weekend_codes = {c for d in weekend_days for c in posts[d]}
+    weekend_codes = {c for d in weekend_days for c in pcode[d]}
     weekend_eligible = []
     for i, doc in enumerate(doctors):
         if doc.get('worksWeekends') is False:
@@ -898,7 +930,8 @@ def _solve_once(config, year, month, time_limit=60.0, seed=None,
         'solverVersion': SOLVER_VERSION,
         'wallTimeSeconds': round(elapsed, 3),
         'seed': seed if seed is not None else 0,
-        'posts': sum(len(p) for p in posts),
+        'posts': requirement,
+        'fixedOverCover': sum(fixed_over_cover.values()),
         'doctors': D,
         'days': n_days,
         'fixedAssignments': fixed_list,

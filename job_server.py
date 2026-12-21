@@ -13,6 +13,12 @@ Endpoints
                                       "doctorId": "d1"}]}
     GET  /solve/<jobId>          -> {"status": "running"|"done"|"error", ...}
 
+surplus is optional too: {"distributable": ["C"], "order": [{"code": "C",
+"weekday": 5}]}. The engine places capacity - cover posts on those day/code pairs
+in that order (weekday 1 = Monday to 7 = Sunday), then on the thinnest-covered
+days, and the solver only decides who works them. Absent, no surplus is placed
+and the month is cover only.
+
 fixedAssignments is optional. Omitted or empty, the solve is exactly what it was
 before the field existed. When present, every entry is hard: the month comes back
 containing it unchanged (rule 27 - the days already worked are not renegotiated)
@@ -36,7 +42,7 @@ import cpsat_engine
 
 # Bumped by hand when the engine image changes, so /health can prove which image
 # is actually running. 21 Dec: added to prove the Workers Builds image route.
-ENGINE_REVISION = 'rev-2026-12-21-b'
+ENGINE_REVISION = 'rev-2026-12-21-c'
 
 JOBS = {}
 JOBS_LOCK = threading.Lock()
@@ -60,8 +66,9 @@ def _run(job_id, payload):
         seed = int(payload.get('seed') or (year * 100 + month))
         limit = float(payload.get('timeLimitSeconds') or 60.0)
         fixed = payload.get('fixedAssignments') or []
+        surplus = payload.get('surplus') or {}
         result = cpsat_engine.solve(config, year, month, time_limit=limit,
-                                    seed=seed, fixed=fixed)
+                                    seed=seed, fixed=fixed, surplus=surplus)
         if fixed and result.get('status') not in ('OPTIMAL', 'FEASIBLE'):
             # The fixed days are already checked against the cover, the doctor's
             # own codes and the weekend rule, so a month that cannot be built with
@@ -148,6 +155,11 @@ class Handler(BaseHTTPRequestHandler):
             payload['fixedAssignments'] = cpsat_engine.normalize_fixed(
                 payload['config'], int(payload['year']), int(payload['month']),
                 payload.get('fixedAssignments'))
+            # The surplus placement is arithmetic, not a search: checked here too,
+            # so a bad code or a weekday outside 1-7 is a 400 naming it.
+            payload['surplus'] = payload.get('surplus') or {}
+            cpsat_engine.plan_surplus(payload['config'], int(payload['year']),
+                                      int(payload['month']), payload['surplus'])
         except Exception as error:  # noqa: BLE001
             self._send(400, {'error': f'bad request: {error}'})
             return

@@ -112,8 +112,97 @@ def normalize_fixed(config, year, month, fixed):
     return out
 
 
-def solve(config, year, month, time_limit=60.0, seed=None, allow_extras=True,
-          carried_nights=None, cover_slack=False, numbers_hard=False, fixed=None):
+def plan_surplus(config, year, month, surplus):
+    """Decide where the surplus posts go, before the solve.
+
+    Rule 33 as amended: the surplus is capacity - cover, and the department's own
+    order decides the placement, so where a surplus post goes is arithmetic, not
+    an optimisation. The solver's job is who works it, never where it goes.
+
+    A code the department has not marked distributable never carries a surplus
+    post, whatever the order says. A row whose weekday does not match, or whose
+    code is not on that day's cover, is skipped rather than mis-placed.
+    """
+    codes = [c['code'] for c in config.get('shiftCodes', [])]
+    code_order = {c: i for i, c in enumerate(codes)}
+    n_days = calendar.monthrange(year, month)[1]
+    dates = [f'{year:04d}-{month:02d}-{d:02d}' for d in range(1, n_days + 1)]
+    covers = []
+    for d in range(n_days):
+        wd = datetime.date(year, month, d + 1).isoweekday()
+        covers.append(config['coverage'][str(wd)])
+    capacity = sum(int(doc.get('targetShifts') or 0)
+                   for doc in config.get('doctors', []))
+    cover_total = sum(len(day) for day in covers)
+    S = capacity - cover_total
+    empty = {'slots': [], 'unplaced': 0, 'perDay': {}, 'perCode': {},
+             'gap': {'days': 0, 'shifts': 0}, 'planned': 0}
+    if not surplus or S <= 0:
+        return empty
+    dist = []
+    for code in surplus.get('distributable') or []:
+        if code not in code_order:
+            raise ValueError(
+                f'surplus.distributable names an unknown shift code {code!r}')
+        dist.append(code)
+    order = surplus.get('order') or []
+    for row in order:
+        if not isinstance(row, dict):
+            raise ValueError('surplus.order must be a list of {code, weekday}')
+        if row.get('code') not in code_order:
+            raise ValueError('surplus.order names an unknown shift code '
+                             f'{row.get("code")!r}')
+        weekday = row.get('weekday')
+        if not isinstance(weekday, int) or not 1 <= weekday <= 7:
+            raise ValueError('surplus.order weekday must be 1 (Monday) to 7 (Sunday)')
+    slots = []
+    # First pass: the order, top to bottom, earliest matching day first.
+    for row in order:
+        if len(slots) >= S:
+            break
+        code = row['code']
+        if code not in dist:
+            continue
+        for d in range(n_days):
+            if len(slots) >= S:
+                break
+            if datetime.date(year, month, d + 1).isoweekday() != row['weekday']:
+                continue
+            if code not in covers[d]:
+                continue
+            slots.append((d, code))
+    # Second pass: the days left, thinnest cover first, each day's own first code.
+    if len(slots) < S:
+        taken = {d for d, _ in slots}
+        ranked = sorted(range(n_days),
+                        key=lambda d: (len(covers[d]), d,
+                                       code_order.get(covers[d][0], len(codes))))
+        for d in ranked:
+            if len(slots) >= S:
+                break
+            if d in taken:
+                continue
+            code = covers[d][0]
+            if code not in dist:
+                continue
+            slots.append((d, code))
+    per_day = {}
+    per_code = {}
+    for d, code in slots:
+        per_day[dates[d]] = per_day.get(dates[d], 0) + 1
+        per_code[code] = per_code.get(code, 0) + 1
+    day_counts = [per_day.get(ds, 0) for ds in dates]
+    shift_counts = [per_code.get(code, 0) for code in dist] or [0]
+    return {'slots': slots, 'unplaced': S - len(slots), 'perDay': per_day,
+            'perCode': per_code,
+            'gap': {'days': max(day_counts) - min(day_counts),
+                    'shifts': max(shift_counts) - min(shift_counts)},
+            'planned': S}
+
+
+def solve(config, year, month, time_limit=60.0, seed=None,
+          carried_nights=None, cover_slack=False, numbers_hard=False, fixed=None,
+          surplus=None):
     codes = {c['code']: {'code': c['code'], 'start': hhmm(c['start']),
                          'end': hhmm(c['end']),
                          'noHours': bool(c.get('noHours', False)),
@@ -154,28 +243,33 @@ def solve(config, year, month, time_limit=60.0, seed=None, allow_extras=True,
             m.Add(sum(terms) == w)
             work[i, d] = w
 
+    # Rule 33 as amended: where a surplus post goes is settled before the solve
+    # (plan_surplus), so the cover is an exact equality here - need plus whatever
+    # the plan put on that day and code - and the extras variable that used to
+    # absorb a per-day allowance is gone. cover_slack is the older mode that lets
+    # the cover give a post away; it keeps its own variable and the service never
+    # asks for it.
+    plan = plan_surplus(config, year, month, surplus)
+    planned = {}
+    for d, code in plan['slots']:
+        planned[(d, code)] = planned.get((d, code), 0) + 1
     extras = {}
     give = {}
     for d in range(n_days):
         for c in set(posts[d]):
             need = posts[d].count(c)
             holders = [x[i, d, c] for i in range(D) if (i, d, c) in x]
-            e = m.NewBoolVar(f'e_{d}_{c}')
-            extras[d, c] = e
             if cover_slack:
                 # The cover may give (a post nobody fills) or take (a post put on
                 # to meet the numbers), each at unit cost: whichever direction the
                 # month is short in, this reports the smallest set.
+                e = m.NewBoolVar(f'e_{d}_{c}')
+                extras[d, c] = e
                 g = m.NewIntVar(0, need, f'give_{d}_{c}')
                 give[d, c] = g
                 m.Add(sum(holders) + g - e == need)
                 continue
-            m.Add(sum(holders) >= need)
-            m.Add(sum(holders) <= need + (1 if allow_extras else 0))
-            if allow_extras:
-                m.Add(sum(holders) == need + e)
-            else:
-                m.Add(sum(holders) == need)
+            m.Add(sum(holders) == need + planned.get((d, c), 0))
 
     # A doctor's own restrictions: the codes he may work, and whether he works
     # weekends at all (rule 25).
@@ -362,7 +456,10 @@ def solve(config, year, month, time_limit=60.0, seed=None, allow_extras=True,
         'nightsSpread': None,
         'short': {},
         'over': {},
-        'extras': [],
+        'surplusPerDay': plan['perDay'],
+        'surplusPerCode': plan['perCode'],
+        'surplusUnplaced': plan['unplaced'],
+        'surplusFairnessGap': plan['gap'],
         'objective': None,
     }
     if status in (cp_model.OPTIMAL, cp_model.FEASIBLE):
@@ -376,8 +473,6 @@ def solve(config, year, month, time_limit=60.0, seed=None, allow_extras=True,
                         for i in range(D) if solver.Value(short[i])}
         out['over'] = {doctors[i]['id']: solver.Value(over[i])
                        for i in range(D) if solver.Value(over[i])}
-        out['extras'] = [{'date': dates[d], 'code': c}
-                         for (d, c), var in extras.items() if solver.Value(var)]
         out['objective'] = solver.ObjectiveValue()
         out['maxDeviationScaled'] = solver.Value(maxdev)
         out['carriedNights'] = {doctors[i]['id']: carried_vals[i] for i in range(D)}

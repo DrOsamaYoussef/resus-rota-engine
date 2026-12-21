@@ -334,23 +334,35 @@ def plan_surplus(config, year, month, surplus):
                 continue
             slots.append((d, code))
             row_placed[position] += 1
-    # Second pass: the days left, thinnest cover first, each day's own first code.
+    # Second pass - rules 33 item 3 and 34: with no order to follow, the surplus
+    # goes to the days with the least cover first, one post per day per round, and
+    # the rounds repeat until the surplus is used up. A day takes the first code on
+    # its own cover that the department has marked distributable, not only the
+    # first code it happens to list: a department whose distributable code is not
+    # the first one on the day was getting no surplus at all, and S posts came back
+    # unplaced while the month still had capacity to place them.
     fallback = 0
     if len(slots) < S:
-        taken = {d for d, _ in slots}
-        ranked = sorted(range(n_days),
-                        key=lambda d: (len(covers[d]), d,
-                                       code_order.get(covers[d][0], len(codes))))
-        for d in ranked:
-            if len(slots) >= S:
+        def fallback_code(d):
+            for code in covers[d]:
+                if code in dist:
+                    return code
+            return None
+
+        ranked = sorted(range(n_days), key=lambda d: (len(covers[d]), d))
+        while len(slots) < S:
+            placed_this_round = 0
+            for d in ranked:
+                if len(slots) >= S:
+                    break
+                code = fallback_code(d)
+                if code is None:
+                    continue
+                slots.append((d, code))
+                fallback += 1
+                placed_this_round += 1
+            if not placed_this_round:
                 break
-            if d in taken:
-                continue
-            code = covers[d][0]
-            if code not in dist:
-                continue
-            slots.append((d, code))
-            fallback += 1
     per_day = {}
     per_code = {}
     for d, code in slots:
@@ -610,6 +622,9 @@ def _solve_once(config, year, month, time_limit=60.0, seed=None,
             cap = n_days
         else:
             cap = 0
+        # No doctor can work more overtime than the whole gap: the tightest bound
+        # the arithmetic gives, and the one that keeps the search small.
+        cap = min(cap, max(gap, 0))
         cap = max(cap, pinned.get(i, 0) - target)
         ot_cap[i] = cap
         s = m.NewIntVar(0, target, f'short_{i}')
@@ -667,13 +682,14 @@ def _solve_once(config, year, month, time_limit=60.0, seed=None,
     # Overtime fairness (rules 12, 36 and 69): the gap fixes how many overtime
     # shifts there are, so what is left to decide is who carries them. Minimise the
     # most any one doctor carries, then the spread across the doctors who offered.
-    ot_max = m.NewIntVar(0, n_days, 'ot_max')
-    ot_min = m.NewIntVar(0, n_days, 'ot_min')
-    for i in range(D):
-        m.Add(ot_max >= over[i])
-        m.Add(ot_min <= over[i])
-    ot_spread = m.NewIntVar(0, n_days, 'ot_spread')
-    m.Add(ot_spread == ot_max - ot_min)
+    # Only a month with a card and a gap has any overtime to share out; without
+    # one the model is exactly the model it was before the card existed.
+    ot_fairness = 0
+    if gap > 0 and card['mode']:
+        ot_max = m.NewIntVar(0, max(gap, 1), 'ot_max')
+        for i in range(D):
+            m.Add(ot_max >= over[i])
+        ot_fairness = 100000 * ot_max
     uncovered_total = sum(uncovered.values()) if uncovered else 0
 
     give_cost = (sum(give.values()) + sum(extras.values())) if give else 0
@@ -682,10 +698,9 @@ def _solve_once(config, year, month, time_limit=60.0, seed=None,
         + 100000000 * give_cost
         + 100000000 * sum(short.values())
         + 100000000 * sum(over.values())
-        + 100000 * ot_max
+        + ot_fairness
         + 1000000 * sum(extras.values())
         + 1000 * maxdev
-        + 1000 * ot_spread
         + 10 * spread
         + sum(nights.values())
     )
@@ -932,7 +947,14 @@ def solve(config, year, month, time_limit=60.0, seed=None, carried_nights=None,
                 overtime=overtime, allow_uncovered=True)
             result = _better(relaxed, result)
         best = result if best is None else _better(result, best)
-        if (best.get('uncoveredCount') or 0) == 0 and best.get('status') == 'OPTIMAL':
+        # The search is for a month that is short for a reason a different
+        # arrangement could fix. A month short by exactly its arithmetic gap
+        # (capacity below requirement) cannot be fixed by re-ordering anything, so
+        # it is not retried: three passes over a month that is short by design
+        # would triple the wait for the same answer.
+        if (best.get('status') == 'OPTIMAL'
+                and (best.get('uncoveredCount') or 0)
+                <= max(0, requirement - capacity)):
             break
     return best
 
@@ -947,3 +969,4 @@ if __name__ == '__main__':
     print(json.dumps({k: v for k, v in result.items() if k != 'assignments'},
                      indent=2))
     json.dump(result, open(f'/tmp/cpsat_{year}_{month}.json', 'w'), indent=1)
+

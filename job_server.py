@@ -6,6 +6,11 @@ deliberate: a proxied Cloudflare zone cuts a request at 125 seconds, and a hard
 month can take minutes, so nothing is answered inside one long request.
 
 Endpoints
+    While the container is not ready the Worker in front of it answers
+    503 {"status": "waking", "retryAfterSeconds": 5} with Retry-After, so a
+    request that arrives during a rollout is told to wait rather than failing
+    as a broken connection. Nothing here answers that: it never reaches us.
+
     GET  /health                 -> {"ok": true, "solver": "...",
                                     "imageRevision": "...",
                                     "sourceDigest": "..."}

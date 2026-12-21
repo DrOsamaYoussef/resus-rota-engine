@@ -8,8 +8,17 @@ month can take minutes, so nothing is answered inside one long request.
 Endpoints
     GET  /health                 -> {"ok": true, "solver": "..."}
     POST /solve                  -> 202 {"jobId": "..."}
-         body: {"config": {...}, "year": 2027, "month": 1, "seed": 202701}
+         body: {"config": {...}, "year": 2027, "month": 1, "seed": 202701,
+                "fixedAssignments": [{"date": "2027-01-03", "code": "A",
+                                      "doctorId": "d1"}]}
     GET  /solve/<jobId>          -> {"status": "running"|"done"|"error", ...}
+
+fixedAssignments is optional. Omitted or empty, the solve is exactly what it was
+before the field existed. When present, every entry is hard: the month comes back
+containing it unchanged (rule 27 - the days already worked are not renegotiated)
+and the rest is solved around it. An entry that cannot be placed is refused with
+400 and a message naming the entry and the rule it breaks, so the client can say
+which day and which doctor is the problem.
 
 Nothing is stored beyond the process: a finished job is kept for a few minutes so
 the client can collect it, then dropped.
@@ -27,7 +36,7 @@ import cpsat_engine
 
 # Bumped by hand when the engine image changes, so /health can prove which image
 # is actually running. 21 Dec: added to prove the Workers Builds image route.
-ENGINE_REVISION = 'rev-2026-12-21-a'
+ENGINE_REVISION = 'rev-2026-12-21-b'
 
 JOBS = {}
 JOBS_LOCK = threading.Lock()
@@ -50,7 +59,19 @@ def _run(job_id, payload):
         month = int(payload['month'])
         seed = int(payload.get('seed') or (year * 100 + month))
         limit = float(payload.get('timeLimitSeconds') or 60.0)
-        result = cpsat_engine.solve(config, year, month, time_limit=limit, seed=seed)
+        fixed = payload.get('fixedAssignments') or []
+        result = cpsat_engine.solve(config, year, month, time_limit=limit,
+                                    seed=seed, fixed=fixed)
+        if fixed and result.get('status') not in ('OPTIMAL', 'FEASIBLE'):
+            # The fixed days are already checked against the cover, the doctor's
+            # own codes and the weekend rule, so a month that cannot be built with
+            # them fails on something only the solve can see: rest, run length or
+            # the numbers. Name them, so the head can drop one and retry.
+            names = ', '.join(f"{item['date']} {item['code']} {item['doctorId']}"
+                              for item in fixed)
+            raise ValueError('the month cannot be built with the fixed days '
+                             f'({names}): they clash with rest, run length or the '
+                             'numbers')
         with JOBS_LOCK:
             job = JOBS.get(job_id)
             if job is None:
@@ -121,6 +142,12 @@ class Handler(BaseHTTPRequestHandler):
             payload = json.loads(raw)
             if 'config' not in payload:
                 raise ValueError('config is required')
+            # Checked here, before a job exists, so a fixed day that cannot be
+            # placed is refused with a 400 naming it instead of becoming a job
+            # that fails a minute later.
+            payload['fixedAssignments'] = cpsat_engine.normalize_fixed(
+                payload['config'], int(payload['year']), int(payload['month']),
+                payload.get('fixedAssignments'))
         except Exception as error:  # noqa: BLE001
             self._send(400, {'error': f'bad request: {error}'})
             return

@@ -7,6 +7,10 @@ change when the engine behind them does.
 Pinned: ortools 9.15.6755, one worker, the seed given, the solver version and the
 status recorded with the month.
 
+Fixed assignments (optional, `fixed=`): {date, code, doctorId} entries the month
+must contain exactly as handed in - the days already worked, which rule 27 does
+not allow the engine to move. Omitted, the solve is exactly what it was before.
+
     python3 server/cpsat_engine.py config.json 2027 1 [--time-limit 60]
 """
 import calendar
@@ -35,8 +39,81 @@ def rest_ok(prev, nxt, min_rest):
     return start - end >= min_rest * 60
 
 
+def normalize_fixed(config, year, month, fixed):
+    """Validate the fixed assignments the app hands in and return them normalised.
+
+    A fixed assignment is hard, not a preference: rule 27 says the days already
+    worked stay exactly as they are, so the month must contain it untouched and
+    the solver builds the rest around it. Everything that can be contradicted
+    without solving is checked here, so the client is told which day, which
+    doctor and which rule is the problem instead of being handed an infeasible
+    month with no explanation.
+    """
+    if fixed is None:
+        return []
+    if not isinstance(fixed, list):
+        raise ValueError('fixedAssignments must be a list of {date, code, doctorId}')
+    codes = {c['code']: c for c in config.get('shiftCodes', [])}
+    doctors = config.get('doctors', [])
+    doc_index = {doc.get('id'): i for i, doc in enumerate(doctors)}
+    weekend_wd = set(config.get('weekendDays') or [5, 6])
+    n_days = calendar.monthrange(year, month)[1]
+    dates = [f'{year:04d}-{month:02d}-{d:02d}' for d in range(1, n_days + 1)]
+    date_index = {ds: k for k, ds in enumerate(dates)}
+    cover = {}
+    for k, ds in enumerate(dates):
+        wd = datetime.date(year, month, k + 1).isoweekday()
+        cover[ds] = config['coverage'][str(wd)]
+    seen = {}
+    out = []
+    for position, item in enumerate(fixed):
+        where = f'fixed assignment {position + 1}'
+        if not isinstance(item, dict):
+            raise ValueError(f'{where} is not an object')
+        ds = item.get('date')
+        code = item.get('code')
+        doc_id = item.get('doctorId')
+        if not isinstance(ds, str) or ds not in date_index:
+            raise ValueError(f'{where}: {ds!r} is not a date in {year}-{month:02d}')
+        where = f'{where} ({ds} {code} {doc_id})'
+        if doc_id not in doc_index:
+            raise ValueError(f'{where}: unknown doctor {doc_id!r}')
+        if code not in codes:
+            raise ValueError(f'{where}: unknown shift code {code!r}')
+        if code not in cover[ds]:
+            raise ValueError(f'{where}: {code} is not on the cover that day')
+        doc = doctors[doc_index[doc_id]]
+        allowed = doc.get('allowedCodes') or []
+        if allowed and code not in allowed:
+            raise ValueError(f'{where}: {doc_id} may only work ' + ', '.join(allowed))
+        if doc.get('worksWeekends') is False:
+            wd = datetime.date(year, month, date_index[ds] + 1).isoweekday()
+            if wd in weekend_wd:
+                raise ValueError(f'{where}: {doc_id} does not work weekends')
+        if ds in (doc.get('unavailableDates') or []):
+            raise ValueError(f'{where}: {doc_id} is unavailable that day')
+        key = (doc_id, ds)
+        if key in seen and seen[key] != code:
+            raise ValueError(f'{where}: {doc_id} is fixed twice that day '
+                             f'({seen[key]} and {code})')
+        if key in seen:
+            continue
+        seen[key] = code
+        out.append({'date': ds, 'code': code, 'doctorId': doc_id})
+    counts = {}
+    for item in out:
+        key = (item['date'], item['code'])
+        counts[key] = counts.get(key, 0) + 1
+    for (ds, code), count in counts.items():
+        need = cover[ds].count(code)
+        if count > need:
+            raise ValueError(f'{count} fixed assignments for {code} on {ds} '
+                             f'but the cover has {need}')
+    return out
+
+
 def solve(config, year, month, time_limit=60.0, seed=None, allow_extras=True,
-          carried_nights=None, cover_slack=False, numbers_hard=False):
+          carried_nights=None, cover_slack=False, numbers_hard=False, fixed=None):
     codes = {c['code']: {'code': c['code'], 'start': hhmm(c['start']),
                          'end': hhmm(c['end']),
                          'noHours': bool(c.get('noHours', False)),
@@ -116,6 +193,18 @@ def solve(config, year, month, time_limit=60.0, seed=None, allow_extras=True,
                     for c in set(posts[d]):
                         if (i, d, c) in x:
                             m.Add(x[i, d, c] == 0)
+
+    # Fixed assignments (rule 27): the days already worked come back exactly as
+    # they were handed in. Hard constraints, not preferences - the validator has
+    # already refused anything that contradicts the cover, the doctor's own codes,
+    # the weekend rule or his unavailable days, so what is left is only the
+    # coupling with rest, run length and the numbers.
+    fixed_list = normalize_fixed(config, year, month, fixed)
+    date_index = {ds: k for k, ds in enumerate(dates)}
+    doc_index = {doc.get('id'): i for i, doc in enumerate(doctors)}
+    for item in fixed_list:
+        m.Add(x[doc_index[item['doctorId']], date_index[item['date']],
+                item['code']] == 1)
 
     for i, doc in enumerate(doctors):
         for key in doc.get('unavailableDates', []):
@@ -267,6 +356,7 @@ def solve(config, year, month, time_limit=60.0, seed=None, allow_extras=True,
         'posts': sum(len(p) for p in posts),
         'doctors': D,
         'days': n_days,
+        'fixedAssignments': fixed_list,
         'assignments': [],
         'nightsPerDoctor': {},
         'nightsSpread': None,

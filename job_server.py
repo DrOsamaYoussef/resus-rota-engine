@@ -49,7 +49,7 @@ import cpsat_engine
 
 # Bumped by hand when the engine image changes, so /health can prove which image
 # is actually running. 21 Dec: added to prove the Workers Builds image route.
-ENGINE_REVISION = 'rev-2026-12-21-f'
+ENGINE_REVISION = 'rev-2026-12-21-h'
 
 JOBS = {}
 JOBS_LOCK = threading.Lock()
@@ -75,9 +75,11 @@ def _run(job_id, payload):
         fixed = payload.get('fixedAssignments') or []
         surplus = payload.get('surplus') or {}
         overtime = payload.get('overtime') or None
+        previous_family = payload.get('previousFamily') or None
         result = cpsat_engine.solve(config, year, month, time_limit=limit,
                                     seed=seed, fixed=fixed, surplus=surplus,
-                                    overtime=overtime)
+                                    overtime=overtime,
+                                    previous_family=previous_family)
         if fixed and result.get('status') not in ('OPTIMAL', 'FEASIBLE'):
             # The fixed days are already checked against the cover, the doctor's
             # own codes and the weekend rule, so a month that cannot be built with
@@ -179,6 +181,9 @@ class Handler(BaseHTTPRequestHandler):
             payload['overtime'] = cpsat_engine.normalize_overtime(
                 payload['config'], int(payload['year']), int(payload['month']),
                 payload.get('overtime'))
+            cpsat_engine.normalize_previous_family(
+                payload['config'], payload.get('previousFamily'))
+            cpsat_engine.normalize_family_boundary(payload['config'])
         except Exception as error:  # noqa: BLE001
             self._send(400, {'error': f'bad request: {error}'})
             return

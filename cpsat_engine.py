@@ -273,6 +273,82 @@ def normalize_overtime(config, year, month, overtime):
     return out
 
 
+def _boundary_minutes(value):
+    if not isinstance(value, str) or len(value) != 5 or value[2] != ':':
+        raise ValueError(f'rules.familyBoundary {value!r} is not a time as HH:MM')
+    try:
+        hour, minute = int(value[:2]), int(value[3:])
+    except ValueError:
+        raise ValueError(f'rules.familyBoundary {value!r} is not a time as HH:MM')
+    if not (0 <= hour <= 23 and 0 <= minute <= 59):
+        raise ValueError(f'rules.familyBoundary {value!r} is not a time of day')
+    return hour * 60 + minute
+
+
+def normalize_family_boundary(config):
+    """The boundary as the panel sends it, checked before a job starts."""
+    rules = config.get('rules') or {}
+    value = rules.get('familyBoundary')
+    if value is None:
+        return None
+    _boundary_minutes(value)
+    return value
+
+
+def family_boundary(codes, rules):
+    """Where the morning family ends and the evening one begins (rules 43 and 44).
+
+    The boundary is the department's: `rules.familyBoundary` as "HH:MM". A
+    department that has not set one gets the midpoint between its earliest start and
+    its own night start, which on a 07:00 to 23:00 department with an 18:00 night
+    start puts A and A* in the morning family and B, B* and C in the evening one -
+    the split rule 43's example describes. The result says which of the two it used,
+    so a derived boundary is never mistaken for one the head set.
+    """
+    value = rules.get('familyBoundary')
+    if value is not None:
+        return _boundary_minutes(value), 'set'
+    starts = [info['start'] for info in codes.values()]
+    if not starts:
+        return None, 'none'
+    earliest = min(starts)
+    night_start = hhmm(rules.get('nightStart') or '18:00')
+    if night_start > earliest:
+        return earliest + (night_start - earliest) // 2, 'derived'
+    return earliest + 12 * 60, 'derived'
+
+
+def shift_families(codes, boundary):
+    """Which part of the day each code occupies, from its own start (rules 43, 44)."""
+    if boundary is None:
+        return {}
+    return {code: ('morning' if info['start'] < boundary else 'evening')
+            for code, info in codes.items()}
+
+
+def normalize_previous_family(config, previous):
+    """The family each doctor ended the month before on (rule 44).
+
+    Sent by the client, because the engine cannot infer it: a month that ended on
+    days carries no nights to infer from. Absent, nothing is assumed - the month is
+    built exactly as it is built without the field, and the result says so.
+    """
+    if previous is None:
+        return {}
+    if not isinstance(previous, dict):
+        raise ValueError('previousFamily must be an object {doctorId: "morning"|"evening"}')
+    doc_ids = {doc.get('id') for doc in config.get('doctors', [])}
+    out = {}
+    for doc_id, family in previous.items():
+        if doc_id not in doc_ids:
+            raise ValueError(f'previousFamily names an unknown doctor {doc_id!r}')
+        if family not in ('morning', 'evening'):
+            raise ValueError(f'previousFamily for {doc_id} must be "morning" or '
+                             f'"evening", not {family!r}')
+        out[doc_id] = family
+    return out
+
+
 def plan_surplus(config, year, month, surplus):
     """Decide where the surplus posts go, before the solve.
 
@@ -385,7 +461,8 @@ def plan_surplus(config, year, month, surplus):
 
 def _solve_once(config, year, month, time_limit=60.0, seed=None,
                 carried_nights=None, cover_slack=False, numbers_hard=False,
-                fixed=None, surplus=None, overtime=None, allow_uncovered=None):
+                fixed=None, surplus=None, overtime=None, allow_uncovered=None,
+                previous_family=None):
     codes = {c['code']: {'code': c['code'], 'start': hhmm(c['start']),
                          'end': hhmm(c['end']),
                          'noHours': bool(c.get('noHours', False)),
@@ -419,6 +496,7 @@ def _solve_once(config, year, month, time_limit=60.0, seed=None,
     requirement = sum(len(p) for p in posts)
     gap = requirement - capacity
     card = normalize_overtime(config, year, month, overtime)
+    carried_family = normalize_previous_family(config, previous_family)
     if gap <= 0:
         # No gap, no overtime: the card is not read for placement at all.
         card = dict(card, mode=None, days=[], perDoctor={})
@@ -679,6 +757,40 @@ def _solve_once(config, year, month, time_limit=60.0, seed=None,
     # Lexicographic, in the rule 45 order: the numbers first, then the cover
     # (an extra post is worse than a spare night), then fairness as min-max, and
     # only then the tie-break that spreads nights evenly.
+    # Weekend fairness (rule 36): weekend and holiday days are spread so that no
+    # doctor is more than one ahead of another. The nights are balanced already;
+    # the weekends were not balanced at all, so a month could hand one doctor none
+    # and another nine. Only doctors who can actually take a weekend post are
+    # counted, or the spread would be measured against a doctor who never works
+    # one and force everyone else to zero.
+    weekend_days = [d for d in range(n_days)
+                    if datetime.date(year, month, d + 1).isoweekday() in weekend_wd]
+    weekend_codes = {c for d in weekend_days for c in posts[d]}
+    weekend_eligible = []
+    for i, doc in enumerate(doctors):
+        if doc.get('worksWeekends') is False:
+            continue
+        allowed = doc.get('allowedCodes') or []
+        if allowed and not (set(allowed) & weekend_codes):
+            continue
+        weekend_eligible.append(i)
+    weekend_spread = None
+    if weekend_eligible and weekend_days:
+        wk = {}
+        for i in range(D):
+            terms = [x[i, d, c] for d in weekend_days for c in set(posts[d])
+                     if (i, d, c) in x]
+            v = m.NewIntVar(0, len(weekend_days), f'weekend_{i}')
+            m.Add(v == sum(terms))
+            wk[i] = v
+        wk_max = m.NewIntVar(0, len(weekend_days), 'weekend_max')
+        wk_min = m.NewIntVar(0, len(weekend_days), 'weekend_min')
+        for i in weekend_eligible:
+            m.Add(wk_max >= wk[i])
+            m.Add(wk_min <= wk[i])
+        weekend_spread = m.NewIntVar(0, len(weekend_days), 'weekend_spread')
+        m.Add(weekend_spread == wk_max - wk_min)
+
     # Overtime fairness (rules 12, 36 and 69): the gap fixes how many overtime
     # shifts there are, so what is left to decide is who carries them. Minimise the
     # most any one doctor carries, then the spread across the doctors who offered.
@@ -701,6 +813,7 @@ def _solve_once(config, year, month, time_limit=60.0, seed=None,
         + ot_fairness
         + 1000000 * sum(extras.values())
         + 1000 * maxdev
+        + (1000 * weekend_spread if weekend_spread is not None else 0)
         + 10 * spread
         + sum(nights.values())
     )
@@ -741,7 +854,29 @@ def _solve_once(config, year, month, time_limit=60.0, seed=None,
         'surplusFallback': plan['fallback'],
         'surplusWeekdays': plan['weekdays'],
         'objective': None,
+        'surplusNotice': None,
     }
+    # A month whose doctors' numbers total more than its cover, and whose surplus
+    # was never placed, is short for a reason the engine knows and the head does
+    # not: say it, in a sentence, rather than let the app show a short month with no
+    # explanation. Nothing here guesses about the client - it reports the arithmetic
+    # it was given and whether a place to put the surplus arrived.
+    surplus_wanted = capacity - requirement
+    surplus_placed = len(plan['slots'])
+    if surplus_wanted > 0 and surplus_placed < surplus_wanted:
+        missing = surplus_wanted - surplus_placed
+        supplied = bool(surplus and (surplus.get('distributable')
+                                     or surplus.get('order')))
+        if supplied:
+            out['surplusNotice'] = (
+                f'the doctors numbers total {capacity} against a cover of '
+                f'{requirement}: {missing} shifts of capacity could not be placed on '
+                f'any day whose cover carries a distributable code')
+        else:
+            out['surplusNotice'] = (
+                f'the doctors numbers total {capacity} against a cover of '
+                f'{requirement}: {missing} shifts of capacity were not placed '
+                f'because no surplus was sent')
     if status in (cp_model.OPTIMAL, cp_model.FEASIBLE):
         mine = {i: {} for i in range(D)}
         for (i, d, c), var in x.items():
@@ -761,6 +896,42 @@ def _solve_once(config, year, month, time_limit=60.0, seed=None,
         out['gavePosts'] = [{'date': dates[d], 'code': c, 'count': solver.Value(g)}
                             for (d, c), g in give.items() if solver.Value(g)]
         out['nightsSpread'] = solver.Value(spread)
+        # Rule 44: the part of the month a doctor starts with is the family he
+        # ended the month before on. Reported, not enforced: rule 45 puts gathering
+        # after fairness, so a term for it can only break a tie the rules already
+        # left open, and the split between the families is the department's hours.
+        boundary, boundary_source = family_boundary(codes, rules)
+        family = shift_families(codes, boundary)
+        out['familyOfCode'] = family
+        out['familyBoundary'] = {
+            'time': (f'{boundary // 60:02d}:{boundary % 60:02d}'
+                     if boundary is not None else None),
+            'source': boundary_source}
+        out['familySplit'] = ('not needed' if len(set(family.values())) < 2
+                              else 'two families')
+        if carried_family:
+            order = {}
+            for i, doc in enumerate(doctors):
+                carried = carried_family.get(doc.get('id'))
+                if not carried:
+                    continue
+                worked = sorted(mine[i])
+                opens = family.get(mine[i][worked[0]]) if worked else None
+                order[doc['id']] = {'carried': carried, 'opensWith': opens,
+                                    'ok': opens == carried if opens else None}
+            out['previousFamily'] = carried_family
+            out['familyOrder'] = order
+            out['familyOrdering'] = 'reported'
+            out['familyOrderOk'] = all(v['ok'] for v in order.values()
+                                       if v['ok'] is not None)
+        else:
+            out['previousFamily'] = {}
+            out['familyOrder'] = {}
+            out['familyOrdering'] = 'absent'
+        if weekend_spread is not None:
+            out['weekendSpread'] = solver.Value(weekend_spread)
+            out['weekendsPerDoctor'] = {doctors[i]['id']: solver.Value(wk[i])
+                                        for i in range(D)}
 
         # A post may be worked only by a doctor the department's own records allow
         # it to: his codes, his weekend rule, his start date, his leave and absence.
@@ -908,7 +1079,7 @@ def _better(candidate, current):
 
 def solve(config, year, month, time_limit=60.0, seed=None, carried_nights=None,
           cover_slack=False, numbers_hard=False, fixed=None, surplus=None,
-          overtime=None, attempts=None):
+          overtime=None, attempts=None, previous_family=None):
     """Solve a month, and search before calling it short (rule 51).
 
     A month that comes back with posts left empty has had one arrangement tried.
@@ -926,17 +1097,21 @@ def solve(config, year, month, time_limit=60.0, seed=None, carried_nights=None,
     requirement = sum(len(config['coverage'][
         str(datetime.date(year, month, d + 1).isoweekday())])
         for d in range(len(dates)))
-    if attempts is None:
-        attempts = 3 if requirement > capacity else 1
+    max_attempts = 3 if attempts is None else max(1, attempts)
     base_seed = seed if seed is not None else year * 100 + month
+    gap = max(0, requirement - capacity)
     best = None
-    for attempt in range(max(1, attempts)):
-        share = time_limit if attempts == 1 else max(5.0, time_limit / attempts)
+    tried = []
+    for attempt in range(max_attempts):
+        # The first arrangement gets the whole time limit; a retry gets a share, so
+        # a hard month cannot spend three full budgets looking for a better shape.
+        share = time_limit if attempt == 0 else max(5.0, time_limit / max_attempts)
         result = _solve_once(
             config, year, month, time_limit=share, seed=base_seed + attempt,
             carried_nights=carried_nights, cover_slack=cover_slack,
             numbers_hard=numbers_hard, fixed=fixed, surplus=surplus,
-            overtime=overtime)
+            overtime=overtime, previous_family=previous_family)
+        relaxed_used = False
         if result.get('status') not in ('OPTIMAL', 'FEASIBLE'):
             # Rule 51: before a month is called impossible, let the posts it cannot
             # reach stay empty and name them, rather than refusing the month.
@@ -944,8 +1119,12 @@ def solve(config, year, month, time_limit=60.0, seed=None, carried_nights=None,
                 config, year, month, time_limit=share, seed=base_seed + attempt,
                 carried_nights=carried_nights, cover_slack=cover_slack,
                 numbers_hard=numbers_hard, fixed=fixed, surplus=surplus,
-                overtime=overtime, allow_uncovered=True)
+                overtime=overtime, allow_uncovered=True,
+                previous_family=previous_family)
+            relaxed_used = relaxed is not result
             result = _better(relaxed, result)
+        tried.append({'attempt': attempt + 1, 'seed': base_seed + attempt,
+                      'result': result, 'relaxed': relaxed_used})
         best = result if best is None else _better(result, best)
         # The search is for a month that is short for a reason a different
         # arrangement could fix. A month short by exactly its arithmetic gap
@@ -953,9 +1132,47 @@ def solve(config, year, month, time_limit=60.0, seed=None, carried_nights=None,
         # it is not retried: three passes over a month that is short by design
         # would triple the wait for the same answer.
         if (best.get('status') == 'OPTIMAL'
-                and (best.get('uncoveredCount') or 0)
-                <= max(0, requirement - capacity)):
+                and (best.get('uncoveredCount') or 0) <= gap):
             break
+    # Rule 40: a search that cannot say what it tried is a search nobody can audit.
+    # Every arrangement is listed with its own numbers and the reason it was kept or
+    # refused, and a month that was never re-tried says why not.
+    arrangements = []
+    for item in tried:
+        result = item['result']
+        accepted = result is best
+        entry = {'attempt': item['attempt'], 'seed': item['seed'],
+                 'status': result.get('status'),
+                 'uncovered': result.get('uncoveredCount') or 0,
+                 'objective': result.get('objective'),
+                 'accepted': accepted}
+        if accepted:
+            if len(tried) == 1:
+                if gap and (result.get('uncoveredCount') or 0) <= gap:
+                    entry['reason'] = ('the only arrangement tried: the month is short '
+                                       'by exactly its capacity gap, which no '
+                                       'arrangement can change')
+                else:
+                    entry['reason'] = 'the only arrangement tried'
+            else:
+                entry['reason'] = f'the best of {len(tried)}'
+        else:
+            kept = best or {}
+            if result.get('status') not in ('OPTIMAL', 'FEASIBLE'):
+                entry['reason'] = 'refused: the month could not be built'
+            elif (result.get('uncoveredCount') or 0) > (kept.get('uncoveredCount') or 0):
+                entry['reason'] = 'refused: more posts left empty'
+            elif (result.get('objective') or 0) > (kept.get('objective') or 0):
+                entry['reason'] = 'refused: a higher score for the same month'
+            else:
+                entry['reason'] = 'refused: no better than the month kept'
+        if item['relaxed']:
+            entry['relaxed'] = True
+        arrangements.append(entry)
+    if best is not None:
+        best['arrangements'] = arrangements
+        best['arrangementsTried'] = len(arrangements)
+        best['arrangementsRefused'] = sum(1 for a in arrangements if not a['accepted'])
     return best
 
 

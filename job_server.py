@@ -6,7 +6,9 @@ deliberate: a proxied Cloudflare zone cuts a request at 125 seconds, and a hard
 month can take minutes, so nothing is answered inside one long request.
 
 Endpoints
-    GET  /health                 -> {"ok": true, "solver": "..."}
+    GET  /health                 -> {"ok": true, "solver": "...",
+                                    "imageRevision": "...",
+                                    "sourceDigest": "..."}
     POST /solve                  -> 202 {"jobId": "..."}
          body: {"config": {...}, "year": 2027, "month": 1, "seed": 202701,
                 "fixedAssignments": [{"date": "2027-01-03", "code": "A",
@@ -37,6 +39,7 @@ Nothing is stored beyond the process: a finished job is kept for a few minutes s
 the client can collect it, then dropped.
 """
 
+import hashlib
 import json
 import os
 import threading
@@ -47,9 +50,35 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import cpsat_engine
 
-# Bumped by hand when the engine image changes, so /health can prove which image
-# is actually running. 21 Dec: added to prove the Workers Builds image route.
-ENGINE_REVISION = 'rev-2026-12-21-i'
+# What /health reports as the image it is running. It is the value the build hands
+# in, never a string kept here: a label someone has to remember to bump reads the
+# same for two different engines, which is worse than no label at all. With none
+# handed in it says unknown, and sourceDigest below still tells two images apart.
+ENGINE_REVISION = (os.environ.get('ENGINE_REVISION') or '').strip() or 'unknown'
+
+
+def _source_digest():
+    """A fingerprint of the two files this process runs.
+
+    Taken from the code being served, so it cannot drift from it: two images with
+    different engines have different digests even when neither was given a name.
+    """
+    digest = hashlib.sha256()
+    for path in (os.path.abspath(cpsat_engine.__file__),
+                 os.path.abspath(__file__)):
+        with open(path, 'rb') as handle:
+            digest.update(handle.read())
+    return digest.hexdigest()[:12]
+
+
+SOURCE_DIGEST = _source_digest()
+
+
+def health_payload():
+    """What GET /health answers: the engine, the revision it was built from, and
+    the fingerprint of the code answering."""
+    return {'ok': True, 'solver': cpsat_engine.__name__,
+            'imageRevision': ENGINE_REVISION, 'sourceDigest': SOURCE_DIGEST}
 
 JOBS = {}
 JOBS_LOCK = threading.Lock()
@@ -123,8 +152,7 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):  # noqa: N802 - the stdlib names these
         _prune()
         if self.path == '/health':
-            self._send(200, {'ok': True, 'solver': cpsat_engine.__name__,
-                             'imageRevision': ENGINE_REVISION})
+            self._send(200, health_payload())
             return
         if self.path.startswith('/solve/'):
             job_id = self.path.split('/solve/', 1)[1]

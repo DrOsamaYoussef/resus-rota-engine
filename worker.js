@@ -3,6 +3,8 @@
 // POST /solve       -> 202 {"jobId": "..."}   (the container runs the solve)
 // GET  /solve/<id>  -> {"status": "running"} | {"status": "done", "result": {...}}
 // GET  /health      -> {"ok": true}
+// anything, while the container is not ready
+//                   -> 503 {"status": "waking", "retryAfterSeconds": 5}
 //
 // A solve is a job because a proxied zone cuts a request at 125 seconds. The
 // container itself already answers in that shape, so the Worker forwards and
@@ -26,6 +28,28 @@ import { DurableObject } from 'cloudflare:workers';
 const PORT = 8788;
 const READY_BUDGET_MS = 30000;
 const READY_POLL_MS = 500;
+// How long the client is asked to wait when the container is not up yet. It is
+// advisory: the app decides what to do with it, and it is never a solve answer.
+const RETRY_AFTER_SECONDS = 5;
+
+// A JSON answer with the CORS headers this request's origin is allowed, so a
+// browser can read it. Nothing here ever throws: a throw reaches the edge as an
+// error page with no CORS headers, which a browser can only report as a failed
+// fetch - that is exactly how a deploy window used to look to the app.
+function jsonAnswer(status, payload, cors, extra = {}) {
+  const headers = new Headers(cors);
+  headers.set('content-type', 'application/json');
+  headers.set('cache-control', 'no-store');
+  for (const [name, value] of Object.entries(extra)) headers.set(name, value);
+  return new Response(JSON.stringify(payload), { status, headers });
+}
+
+// The container is starting, or was replaced by a rollout. The month is not
+// refused and nothing is lost: the same request will work in a few seconds.
+function waking(cors) {
+  return jsonAnswer(503, { status: 'waking', retryAfterSeconds: RETRY_AFTER_SECONDS },
+                    cors, { 'retry-after': String(RETRY_AFTER_SECONDS) });
+}
 
 // Origins allowed to call the engine from a browser. Exact match, plus
 // localhost/127.0.0.1 on any port so a dev build on a laptop works.
@@ -48,13 +72,13 @@ function corsHeaders(request) {
 export class SolveContainer extends DurableObject {
   async port() {
     const container = this.ctx.container;
-    if (!container) throw new Error('No container is configured for this Durable Object');
+    if (!container) return null;
     if (!container.running) {
       container.start({ image: container.images.base, enableInternet: false });
     }
     const port = container.getTcpPort(PORT);
-    await this.waitUntilListening(port);
-    return port;
+    const ready = await this.waitUntilListening(port);
+    return ready ? port : null;
   }
 
   // A container that has just been started is not listening yet: the first
@@ -79,14 +103,27 @@ export class SolveContainer extends DurableObject {
   }
 
   async fetch(request) {
+    const cors = corsHeaders(request);
     const port = await this.port();
+    if (!port) {
+      // Not up inside the budget, or no container at all: say so in a shape the
+      // client can read and retry, instead of letting the edge answer for us.
+      return waking(cors);
+    }
     // The container port speaks HTTP only: "Connecting to a container using HTTPS is
     // not currently supported; use HTTP instead. TLS is unnecessary anyway, as the
     // connection is already secure by default." So the scheme is rewritten before the
     // request is handed to the port, and everything else about it is left alone.
     const url = new URL(request.url);
     url.protocol = 'http:';
-    return port.fetch(new Request(url.toString(), request));
+    try {
+      return await port.fetch(new Request(url.toString(), request));
+    } catch (error) {
+      // It was listening a moment ago and stopped: a rollout, or a crash. The
+      // client gets the same honest answer rather than a broken connection.
+      console.error('container request failed', error);
+      return waking(cors);
+    }
   }
 }
 

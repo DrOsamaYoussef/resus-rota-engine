@@ -374,14 +374,20 @@ def plan_surplus(config, year, month, surplus):
     empty = {'slots': [], 'unplaced': 0, 'perDay': {}, 'perCode': {},
              'gap': {'days': 0, 'shifts': 0}, 'planned': 0,
              'orderRows': [], 'fallback': 0, 'weekdays': {}}
-    if not surplus or S <= 0:
+    if S <= 0:
         return empty
+    surplus = surplus or {}
     dist = []
     for code in surplus.get('distributable') or []:
         if code not in code_order:
             raise ValueError(
                 f'surplus.distributable names an unknown shift code {code!r}')
         dist.append(code)
+    if not dist:
+        # Nothing is marked as taking a surplus. The surplus is still placed - a
+        # department that has configured nothing lands in stage three rather than
+        # having its extras silently dropped while its doctors finish short.
+        dist = list(codes)
     order = surplus.get('order') or []
     for row in order:
         if not isinstance(row, dict):
@@ -394,7 +400,28 @@ def plan_surplus(config, year, month, surplus):
             raise ValueError('surplus.order weekday must be 1 (Monday) to 7 (Sunday)')
     slots = []
     row_placed = [0] * len(order)
-    # First pass: the order, top to bottom, earliest matching day first.
+    per_day_count = {}
+    per_code_count = {}
+    taken = set()
+
+    def day_code(d):
+        """The code an extra post takes when the day chooses for itself: the code
+        carrying the fewest extras so far, then the thinnest post on that day's
+        cover, then the department's own order.
+
+        The first of those three is what keeps the extras from piling onto one code:
+        with only the thinnest-post rule, every extra in a flat three-post cover
+        lands on the first code of the day and the code gap runs to the whole
+        surplus, which the head reads as unfair even though the days are even.
+        """
+        options = [c for c in covers[d] if c in dist]
+        if not options:
+            return None
+        return min(options, key=lambda c: (per_code_count.get(c, 0),
+                                           covers[d].count(c),
+                                           code_order.get(c, 99)))
+
+    # STAGE ONE - the priority code on the priority days, in the order given.
     for position, row in enumerate(order):
         if len(slots) >= S:
             break
@@ -410,35 +437,58 @@ def plan_surplus(config, year, month, surplus):
                 continue
             slots.append((d, code))
             row_placed[position] += 1
-    # Second pass - rules 33 item 3 and 34: with no order to follow, the surplus
-    # goes to the days with the least cover first, one post per day per round, and
-    # the rounds repeat until the surplus is used up. A day takes the first code on
-    # its own cover that the department has marked distributable, not only the
-    # first code it happens to list: a department whose distributable code is not
-    # the first one on the day was getting no surplus at all, and S posts came back
-    # unplaced while the month still had capacity to place them.
-    fallback = 0
-    if len(slots) < S:
-        def fallback_code(d):
-            for code in covers[d]:
-                if code in dist:
-                    return code
-            return None
-
-        ranked = sorted(range(n_days), key=lambda d: (len(covers[d]), d))
-        while len(slots) < S:
-            placed_this_round = 0
-            for d in ranked:
+            per_day_count[d] = per_day_count.get(d, 0) + 1
+            per_code_count[code] = per_code_count.get(code, 0) + 1
+            taken.add((d, code))
+    # STAGE TWO - the priority days, on any distributable code that day carries and
+    # that stage one has not already used there. One post per day per code, once:
+    # the priority days take what they can before anything spreads, and a day that
+    # has already had its extra does not take another while another day has none.
+    if len(slots) < S and order:
+        priority_days = []
+        for row in order:
+            for d in range(n_days):
+                if datetime.date(year, month, d + 1).isoweekday() == row['weekday'] \
+                        and d not in priority_days:
+                    priority_days.append(d)
+        for d in priority_days:
+            if len(slots) >= S:
+                break
+            for code in sorted([c for c in set(covers[d]) if c in dist],
+                               key=lambda c: code_order.get(c, 99)):
                 if len(slots) >= S:
                     break
-                code = fallback_code(d)
-                if code is None:
+                if (d, code) in taken:
                     continue
                 slots.append((d, code))
-                fallback += 1
-                placed_this_round += 1
-            if not placed_this_round:
+                taken.add((d, code))
+                per_day_count[d] = per_day_count.get(d, 0) + 1
+                per_code_count[code] = per_code_count.get(code, 0) + 1
+
+    # STAGE THREE - every day left: the fewest extras first, then the thinnest cover,
+    # then the earliest date. A day carrying none comes before a day carrying one, and
+    # among equals the thinner day wins, so the spread is even and the thin days fill
+    # first. A stage that cannot place because nothing is configured for it hands the
+    # remainder on rather than stopping the surplus: with no code marked, every code
+    # the department has is eligible and this stage places the lot.
+    fallback = 0
+    while len(slots) < S:
+        placed_this_round = 0
+        ranked = sorted(range(n_days),
+                        key=lambda d: (per_day_count.get(d, 0), len(covers[d]), d))
+        for d in ranked:
+            if len(slots) >= S:
                 break
+            code = day_code(d)
+            if code is None:
+                continue
+            slots.append((d, code))
+            per_day_count[d] = per_day_count.get(d, 0) + 1
+            per_code_count[code] = per_code_count.get(code, 0) + 1
+            fallback += 1
+            placed_this_round += 1
+        if not placed_this_round:
+            break
     per_day = {}
     per_code = {}
     for d, code in slots:
@@ -1131,7 +1181,10 @@ def solve(config, year, month, time_limit=60.0, seed=None, carried_nights=None,
         # (capacity below requirement) cannot be fixed by re-ordering anything, so
         # it is not retried: three passes over a month that is short by design
         # would triple the wait for the same answer.
-        if (best.get('status') == 'OPTIMAL'
+        # A month that is already as complete as the arithmetic allows needs no
+        # second arrangement: the search exists to rescue a month left short, not to
+        # prove a complete one optimal, and a second pass costs a second solve.
+        if (best.get('status') in ('OPTIMAL', 'FEASIBLE')
                 and (best.get('uncoveredCount') or 0) <= gap):
             break
     # Rule 40: a search that cannot say what it tried is a search nobody can audit.

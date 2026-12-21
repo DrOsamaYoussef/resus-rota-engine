@@ -60,10 +60,7 @@ def normalize_fixed(config, year, month, fixed):
     n_days = calendar.monthrange(year, month)[1]
     dates = [f'{year:04d}-{month:02d}-{d:02d}' for d in range(1, n_days + 1)]
     date_index = {ds: k for k, ds in enumerate(dates)}
-    cover = {}
-    for k, ds in enumerate(dates):
-        wd = datetime.date(year, month, k + 1).isoweekday()
-        cover[ds] = config['coverage'][str(wd)]
+    cover = dict(zip(dates, day_cover(config, year, month, dates)))
     seen = {}
     out = []
     for position, item in enumerate(fixed):
@@ -208,6 +205,27 @@ def doctor_quota(doc, year, month, dates, blocked=None):
         return 0
     from_start = [ds for ds in month_available if ds >= start]
     return _round_half_up(target * len(from_start) / len(month_available))
+
+
+def day_cover(config, year, month, dates):
+    """The cover each day of the month asks for.
+
+    Rule 21: the weekday rule is the default, and a day he sets overrides it for
+    that day. The app sends the weekday map as `coverage` and the days he set as
+    `dayCover`, keyed by date. A date in dayCover with an empty list is a day that
+    asks for nothing, which is not the same as a date left out of it.
+    """
+    weekday = config.get('coverage') or {}
+    own = config.get('dayCover') or {}
+    out = []
+    for d, ds in enumerate(dates):
+        mine = own.get(ds)
+        if mine is not None:
+            out.append(list(mine))
+            continue
+        wd = datetime.date(year, month, d + 1).isoweekday()
+        out.append(list(weekday.get(str(wd)) or []))
+    return out
 
 
 def month_capacity(config, year, month, dates=None):
@@ -364,10 +382,7 @@ def plan_surplus(config, year, month, surplus):
     code_order = {c: i for i, c in enumerate(codes)}
     n_days = calendar.monthrange(year, month)[1]
     dates = [f'{year:04d}-{month:02d}-{d:02d}' for d in range(1, n_days + 1)]
-    covers = []
-    for d in range(n_days):
-        wd = datetime.date(year, month, d + 1).isoweekday()
-        covers.append(config['coverage'][str(wd)])
+    covers = day_cover(config, year, month, dates)
     capacity = month_capacity(config, year, month, dates)
     cover_total = sum(len(day) for day in covers)
     S = capacity - cover_total
@@ -527,10 +542,10 @@ def _solve_once(config, year, month, time_limit=60.0, seed=None,
     night_end = hhmm(rules.get('nightEnd', '05:00'))
     n_days = calendar.monthrange(year, month)[1]
     dates = [f'{year:04d}-{month:02d}-{d:02d}' for d in range(1, n_days + 1)]
-    posts = []
-    for d in range(n_days):
-        wd = datetime.date(year, month, d + 1).isoweekday()
-        posts.append(config['coverage'][str(wd)])
+    posts = day_cover(config, year, month, dates)
+    # The codes a day asks for, in a fixed order. set() over strings follows the
+    # process hash seed, so the same request built a different month each run.
+    pcode = [sorted(set(day)) for day in posts]
 
     # Rules 30 to 32: capacity is the sum of the numbers the doctors must achieve
     # (a joiner's number prorated over the days he is there, rule 68), requirement
@@ -570,13 +585,13 @@ def _solve_once(config, year, month, time_limit=60.0, seed=None,
     x = {}
     for i in range(D):
         for d in range(n_days):
-            for c in set(posts[d]):
+            for c in pcode[d]:
                 x[i, d, c] = m.NewBoolVar(f'x_{i}_{d}_{c}')
     work = {}
     for i in range(D):
         for d in range(n_days):
             w = m.NewBoolVar(f'w_{i}_{d}')
-            terms = [x[i, d, c] for c in set(posts[d]) if (i, d, c) in x]
+            terms = [x[i, d, c] for c in pcode[d] if (i, d, c) in x]
             m.Add(sum(terms) == w)
             work[i, d] = w
 
@@ -594,7 +609,7 @@ def _solve_once(config, year, month, time_limit=60.0, seed=None,
     give = {}
     uncovered = {}
     for d in range(n_days):
-        for c in set(posts[d]):
+        for c in pcode[d]:
             need = posts[d].count(c)
             holders = [x[i, d, c] for i in range(D) if (i, d, c) in x]
             if cover_slack:
@@ -626,13 +641,13 @@ def _solve_once(config, year, month, time_limit=60.0, seed=None,
         allowed = doc.get('allowedCodes') or []
         if allowed:
             for d in range(n_days):
-                for c in set(posts[d]):
+                for c in pcode[d]:
                     if c not in allowed and (i, d, c) in x:
                         m.Add(x[i, d, c] == 0)
         if doc.get('worksWeekends') is False:
             for d in range(n_days):
                 if datetime.date(year, month, d + 1).isoweekday() in weekend_wd:
-                    for c in set(posts[d]):
+                    for c in pcode[d]:
                         if (i, d, c) in x:
                             m.Add(x[i, d, c] == 0)
 
@@ -655,7 +670,7 @@ def _solve_once(config, year, month, time_limit=60.0, seed=None,
         info = availability[doc.get('id')]
         for d, ds in enumerate(dates):
             if ds < info['start'] or ds in info['blocked']:
-                for c in set(posts[d]):
+                for c in pcode[d]:
                     if (i, d, c) in x:
                         m.Add(x[i, d, c] == 0)
 
@@ -664,7 +679,7 @@ def _solve_once(config, year, month, time_limit=60.0, seed=None,
             m.Add(sum(work[i, s + k] for k in range(max_run + 1)) <= max_run)
         for s in range(n_days - max_nights):
             window = [x[i, d, c] for d in range(s, s + max_nights + 1)
-                      for c in set(posts[d])
+                      for c in pcode[d]
                       if (i, d, c) in x and is_night(c)]
             if window:
                 m.Add(sum(window) <= max_nights)
@@ -675,8 +690,8 @@ def _solve_once(config, year, month, time_limit=60.0, seed=None,
     # backwards).
     for i in range(D):
         for d in range(n_days - 1):
-            for cp in set(posts[d]):
-                for cn in set(posts[d + 1]):
+            for cp in pcode[d]:
+                for cn in pcode[d + 1]:
                     if (i, d, cp) in x and (i, d + 1, cn) in x:
                         backward = codes[cn]['start'] < codes[cp]['start']
                         if backward or not rest_ok(codes[cp], codes[cn], min_rest):
@@ -700,7 +715,7 @@ def _solve_once(config, year, month, time_limit=60.0, seed=None,
     max_hours_month = rules.get('maxHoursPerMonth')
     max_off_row = rules.get('maxDaysOffInRow')
     for i in range(D):
-        terms_all = [(d, c) for d in range(n_days) for c in set(posts[d])
+        terms_all = [(d, c) for d in range(n_days) for c in pcode[d]
                      if (i, d, c) in x]
         if max_hours_day:
             for d in range(n_days):
@@ -767,13 +782,13 @@ def _solve_once(config, year, month, time_limit=60.0, seed=None,
             # Overtime may only land on the days the card sets aside, so the work
             # outside those days cannot exceed his own number.
             outside = [x[i, d, c] for d, ds in enumerate(dates) if ds not in card_days
-                       for c in set(posts[d]) if (i, d, c) in x]
+                       for c in pcode[d] if (i, d, c) in x]
             if outside:
                 m.Add(sum(outside) <= max(target, pinned_outside.get(i, 0)))
 
     nights = {}
     for i in range(D):
-        terms = [x[i, d, c] for d in range(n_days) for c in set(posts[d])
+        terms = [x[i, d, c] for d in range(n_days) for c in pcode[d]
                  if (i, d, c) in x and is_night(c)]
         v = m.NewIntVar(0, n_days, f'nights_{i}')
         m.Add(v == sum(terms))
@@ -828,7 +843,7 @@ def _solve_once(config, year, month, time_limit=60.0, seed=None,
     if weekend_eligible and weekend_days:
         wk = {}
         for i in range(D):
-            terms = [x[i, d, c] for d in weekend_days for c in set(posts[d])
+            terms = [x[i, d, c] for d in weekend_days for c in pcode[d]
                      if (i, d, c) in x]
             v = m.NewIntVar(0, len(weekend_days), f'weekend_{i}')
             m.Add(v == sum(terms))
@@ -1144,9 +1159,7 @@ def solve(config, year, month, time_limit=60.0, seed=None, carried_nights=None,
     """
     dates = month_dates(year, month)
     capacity = month_capacity(config, year, month, dates)
-    requirement = sum(len(config['coverage'][
-        str(datetime.date(year, month, d + 1).isoweekday())])
-        for d in range(len(dates)))
+    requirement = sum(len(day) for day in day_cover(config, year, month, dates))
     max_attempts = 3 if attempts is None else max(1, attempts)
     base_seed = seed if seed is not None else year * 100 + month
     gap = max(0, requirement - capacity)

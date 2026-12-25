@@ -104,6 +104,36 @@ def normalize_fixed(config, year, month, fixed):
     return out
 
 
+def _pins_as_fixed(config, year, month):
+    """A head's fixed shift, written as config.doctors[].pins.
+
+    Rule 27: a fixed shift is a hard constraint, not a hint. The app writes it
+    per doctor as {date, code}, and this engine never read it, so on the server
+    a pin vanished without a word while the phone honoured it. They are handed
+    to the same path as fixedAssignments, so one place validates and applies
+    both, and a pin that cannot be honoured is refused by name rather than
+    dropped.
+
+    A pin outside the month being built belongs to another month and is left
+    alone: it is not this month's record and must not fail this month's solve.
+    """
+    prefix = f'{year:04d}-{month:02d}-'
+    out = []
+    for doc in config.get('doctors', []):
+        doc_id = doc.get('id')
+        for pin in doc.get('pins') or []:
+            if not isinstance(pin, dict):
+                continue
+            date = pin.get('date')
+            code = pin.get('code')
+            if not isinstance(date, str) or not isinstance(code, str):
+                continue
+            if not date.startswith(prefix):
+                continue
+            out.append({'date': date, 'code': code, 'doctorId': doc_id})
+    return out
+
+
 def _round_half_up(x):
     return int(x + 0.5)
 
@@ -1287,6 +1317,13 @@ def solve(config, year, month, time_limit=60.0, seed=None, carried_nights=None,
     the month can be regenerated exactly.
     """
     dates = month_dates(year, month)
+    # Rule 27: the head's pins are hard constraints like the days already
+    # worked, and they arrive in a different field. One list, one validation.
+    # A department with no pins is left exactly as it was: fixed keeps whatever
+    # it had, so adding this cannot change a month nobody pinned.
+    pinned = _pins_as_fixed(config, year, month)
+    if pinned:
+        fixed = pinned + list(fixed or [])
     capacity = month_capacity(config, year, month, dates)
     requirement = sum(len(day) for day in day_cover(config, year, month, dates))
     max_attempts = 3 if attempts is None else max(1, attempts)

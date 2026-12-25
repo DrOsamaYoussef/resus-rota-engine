@@ -110,10 +110,19 @@ def _run(job_id, payload):
         surplus = payload.get('surplus') or {}
         overtime = payload.get('overtime') or None
         previous_family = payload.get('previousFamily') or None
+        # Rule 16: the month before is read, not typed. The app sends the nights
+        # each doctor carried and the last shift he worked in the previous month.
+        # This server read neither, so every month solved here started from
+        # nothing: the fairness total ignored the carry and a night run that
+        # crossed the month read as two separate runs.
+        carried_nights = payload.get('carriedNights') or None
+        last_shift = payload.get('lastShift') or None
         result = cpsat_engine.solve(config, year, month, time_limit=limit,
                                     seed=seed, fixed=fixed, surplus=surplus,
                                     overtime=overtime,
-                                    previous_family=previous_family)
+                                    previous_family=previous_family,
+                                    carried_nights=carried_nights,
+                                    last_shift=last_shift)
         if fixed and result.get('status') not in ('OPTIMAL', 'FEASIBLE'):
             # The fixed days are already checked against the cover, the doctor's
             # own codes and the weekend rule, so a month that cannot be built with
@@ -239,4 +248,3 @@ def main():
 
 if __name__ == '__main__':
     main()
-

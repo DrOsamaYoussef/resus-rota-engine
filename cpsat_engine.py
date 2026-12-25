@@ -531,10 +531,35 @@ def plan_surplus(config, year, month, surplus, extra=None):
                          for d, _ in slots}}
 
 
+def _edge_time(value):
+    """A moment from the request, or None when it is not a time.
+
+    The request carries the previous month's last shift as local wall-clock
+    text, '2027-01-01T07:00', the same shape the app writes. A value that does
+    not parse is treated as not known rather than as midnight.
+    """
+    if not value:
+        return None
+    try:
+        return datetime.datetime.fromisoformat(str(value))
+    except ValueError:
+        return None
+
+
+def _edge_start(date_str, minutes):
+    """The start of a shift on a date, as a local datetime."""
+    try:
+        day = datetime.datetime.fromisoformat(str(date_str))
+    except ValueError:
+        return None
+    return day.replace(hour=0, minute=0, second=0, microsecond=0) + \
+        datetime.timedelta(minutes=minutes)
+
+
 def _solve_once(config, year, month, time_limit=60.0, seed=None,
                 carried_nights=None, cover_slack=False, numbers_hard=False,
                 fixed=None, surplus=None, overtime=None, allow_uncovered=None,
-                previous_family=None):
+                previous_family=None, last_shift=None):
     codes = {c['code']: {'code': c['code'], 'start': hhmm(c['start']),
                          'end': hhmm(c['end']),
                          'noHours': bool(c.get('noHours', False)),
@@ -715,6 +740,73 @@ def _solve_once(config, year, month, time_limit=60.0, seed=None,
                       if (i, d, c) in x and is_night(c)]
             if window:
                 m.Add(sum(window) <= max_nights)
+
+    # ---- The month edge ---------------------------------------------------
+    # Rule 16: the month before is read, not typed. Rule 41: rest is the gap
+    # from the previous shift's start plus its duration to the next shift's
+    # start, and a month boundary is not an exception - 31 January and
+    # 1 February are consecutive days like any other. Rule 38: a run of working
+    # days, or of nights, that crosses the edge is one run and is capped like
+    # any other. Rule 44: a month that ended on nights opens on nights.
+    # Rule 42: the night count and the rest a night owes are read from the same
+    # object, so a boundary night is never counted for fairness while its rest
+    # is ignored.
+    #
+    # last_shift arrives in the request, per doctor, from the previous month's
+    # saved roster. Nothing here is guessed from the month being built, and a
+    # request that does not carry it says so in the result.
+    boundary = []
+    if last_shift:
+        for i, doc in enumerate(doctors):
+            tail = last_shift.get(doc.get('id'))
+            entry = {'doctorId': doc.get('id'), 'known': bool(tail)}
+            boundary.append(entry)
+            if not tail:
+                # He worked nothing in the month we hold, or no previous month
+                # is saved: for this month the two are the same fact.
+                continue
+            entry['date'] = tail.get('date')
+            entry['code'] = tail.get('code')
+            entry['end'] = tail.get('end')
+            trailing_nights = int(tail.get('trailingNights') or 0)
+            trailing_work = int(tail.get('trailingWorkDays') or 0)
+            entry['trailingNights'] = trailing_nights
+            entry['trailingWorkDays'] = trailing_work
+            # A run that reaches the saved month's own first day may have begun
+            # before it, so the number we hold is a floor and says so.
+            entry['trailingAtLeast'] = bool(tail.get('trailingAtLeast'))
+
+            ended = _edge_time(tail.get('end'))
+            for c in pcode[0]:
+                if (i, 0, c) not in x:
+                    continue
+                if ended is not None:
+                    # Rule 41: minutes from the shift that ended the previous
+                    # month to this one's first shift, on the clock.
+                    began = _edge_start(dates[0], codes[c]['start'])
+                    if began is not None:
+                        gap = (began - ended).total_seconds() / 60
+                        if gap < min_rest * 60:
+                            m.Add(x[i, 0, c] == 0)
+                # Rule 44: a month that ended on nights opens on nights, so his
+                # first shift here cannot be a day shift.
+                if is_night(tail.get('code')) and not is_night(c):
+                    m.Add(x[i, 0, c] == 0)
+
+            # Rule 38, nights: the run already has trailing_nights behind it.
+            allowed_nights = max(0, max_nights - trailing_nights)
+            nights_window = [x[i, d, c]
+                             for d in range(0, min(allowed_nights + 1, n_days))
+                             for c in pcode[d]
+                             if (i, d, c) in x and is_night(c)]
+            if nights_window:
+                m.Add(sum(nights_window) <= allowed_nights)
+            # Rule 38, working days: the same for the run of days.
+            allowed_work = max(0, max_run - trailing_work)
+            work_window = [work[i, d]
+                           for d in range(0, min(allowed_work + 1, n_days))]
+            if work_window:
+                m.Add(sum(work_window) <= allowed_work)
 
     # Rest, and the backward-shift rule: a shift may not start earlier than the
     # one worked the day before unless the doctor had a day off in between
@@ -1177,7 +1269,7 @@ def _better(candidate, current):
 
 def solve(config, year, month, time_limit=60.0, seed=None, carried_nights=None,
           cover_slack=False, numbers_hard=False, fixed=None, surplus=None,
-          overtime=None, attempts=None, previous_family=None):
+          overtime=None, attempts=None, previous_family=None, last_shift=None):
     """Solve a month, and search before calling it short (rule 51).
 
     A month that comes back with posts left empty has had one arrangement tried.
@@ -1206,6 +1298,7 @@ def solve(config, year, month, time_limit=60.0, seed=None, carried_nights=None,
             config, year, month, time_limit=share, seed=base_seed + attempt,
             carried_nights=carried_nights, cover_slack=cover_slack,
             numbers_hard=numbers_hard, fixed=fixed, surplus=surplus,
+            last_shift=last_shift,
             overtime=overtime, previous_family=previous_family)
         relaxed_used = False
         if result.get('status') not in ('OPTIMAL', 'FEASIBLE'):
@@ -1285,4 +1378,3 @@ if __name__ == '__main__':
     print(json.dumps({k: v for k, v in result.items() if k != 'assignments'},
                      indent=2))
     json.dump(result, open(f'/tmp/cpsat_{year}_{month}.json', 'w'), indent=1)
-

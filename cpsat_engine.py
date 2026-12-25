@@ -1028,6 +1028,10 @@ def _solve_once(config, year, month, time_limit=60.0, seed=None,
         'days': n_days,
         'fixedAssignments': fixed_list,
         'assignments': [],
+        # The month edge as the request carried it: per doctor, the last shift
+        # of the previous month and the run he ended it on, so the boundary can
+        # be read from the result instead of being taken on trust.
+        'boundary': boundary,
         'nightsPerDoctor': {},
         'nightsSpread': None,
         'short': {},

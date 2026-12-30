@@ -13,6 +13,12 @@
 # exports a DurableObject subclass and the container is attached to it here, which
 # is what [exports.SolveContainer] declares. [[migrations]] is gone with it: the
 # exports block carries the storage declaration instead.
+#
+# 30 Dec, owner's order: the job record moves out of the container's memory and
+# into D1 (the site's existing database, one new table `solve_jobs`). The Worker
+# writes the job when the container accepts it and stores the result when it
+# lands, so a container that is recreated without a deploy no longer turns a
+# running month into "unknown". The container keeps no state of record.
 
 name = "resus-rota-engine"
 main = "worker.js"
@@ -25,7 +31,7 @@ compatibility_date = "2026-12-20"
 # inherits the path that already works, costs nothing at this scale, and needs no
 # change to the engine's own routes: /health and /solve stay at the root.
 routes = [
-  { pattern = "engine.resuspass.com", custom_domain = true }
+ { pattern = "engine.resuspass.com", custom_domain = true }
 ]
 
 [[containers]]
@@ -42,3 +48,9 @@ class_name = "SolveContainer"
 type = "durable-object"
 storage = "sqlite"
 
+# The job record. Same database as the site (resus-rota), one table of its own:
+# `solve_jobs`, created by the Worker with CREATE TABLE IF NOT EXISTS.
+[[d1_databases]]
+binding = "DB"
+database_name = "resus-rota"
+database_id = "b5ac8d93-d514-471b-b1af-a675882af6f8"

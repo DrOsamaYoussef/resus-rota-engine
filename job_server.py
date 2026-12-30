@@ -79,11 +79,28 @@ def _source_digest():
 SOURCE_DIGEST = _source_digest()
 
 
+def _engine_digest():
+    """The engine file's own fingerprint.
+
+    sourceDigest covers the engine and this server together, which is right for
+    telling two images apart and wrong for the question the app asks: is the
+    engine on my phone the engine on the server? That question is about one file,
+    so it gets its own answer, taken from the code being served.
+    """
+    with open(os.path.abspath(cpsat_engine.__file__), 'rb') as handle:
+        return hashlib.sha256(handle.read()).hexdigest()[:12]
+
+
+ENGINE_DIGEST = _engine_digest()
+
+
 def health_payload():
-    """What GET /health answers: the engine, the revision it was built from, and
-    the fingerprint of the code answering."""
+    """What GET /health answers: the engine, the revision it was built from, the
+    fingerprint of the code answering, and the engine file's own digest so the app
+    can prove its own engine is the same one before it builds a month offline."""
     return {'ok': True, 'solver': cpsat_engine.__name__,
-            'imageRevision': ENGINE_REVISION, 'sourceDigest': SOURCE_DIGEST}
+            'imageRevision': ENGINE_REVISION, 'sourceDigest': SOURCE_DIGEST,
+            'engineDigest': ENGINE_DIGEST}
 
 JOBS = {}
 JOBS_LOCK = threading.Lock()
@@ -109,7 +126,12 @@ def _run(job_id, payload):
         fixed = payload.get('fixedAssignments') or []
         surplus = payload.get('surplus') or {}
         overtime = payload.get('overtime') or None
-        previous_family = payload.get('previousFamily') or None
+        # previousFamily is gone from the engine's API by the head's decision of
+        # 30 December 2026: the family reaches the engine through lastShift, and a
+        # parameter nobody sets is a trap. This server used to normalise it and
+        # hand it to solve(), which no longer takes it - every POST answered 400
+        # and the deploy was rolled back. A client that still sends it is ignored
+        # rather than refused, so an older app build keeps working.
         # Rule 16: the month before is read, not typed. The app sends the nights
         # each doctor carried and the last shift he worked in the previous month.
         # This server read neither, so every month solved here started from
@@ -120,7 +142,6 @@ def _run(job_id, payload):
         result = cpsat_engine.solve(config, year, month, time_limit=limit,
                                     seed=seed, fixed=fixed, surplus=surplus,
                                     overtime=overtime,
-                                    previous_family=previous_family,
                                     carried_nights=carried_nights,
                                     last_shift=last_shift)
         if fixed and result.get('status') not in ('OPTIMAL', 'FEASIBLE'):
@@ -202,6 +223,7 @@ class Handler(BaseHTTPRequestHandler):
             payload = json.loads(raw)
             if 'config' not in payload:
                 raise ValueError('config is required')
+            cpsat_engine.validate_config(payload['config'])
             # Checked here, before a job exists, so a fixed day that cannot be
             # placed is refused with a 400 naming it instead of becoming a job
             # that fails a minute later.
@@ -223,8 +245,6 @@ class Handler(BaseHTTPRequestHandler):
             payload['overtime'] = cpsat_engine.normalize_overtime(
                 payload['config'], int(payload['year']), int(payload['month']),
                 payload.get('overtime'))
-            cpsat_engine.normalize_previous_family(
-                payload['config'], payload.get('previousFamily'))
             cpsat_engine.normalize_family_boundary(payload['config'])
         except Exception as error:  # noqa: BLE001
             self._send(400, {'error': f'bad request: {error}'})

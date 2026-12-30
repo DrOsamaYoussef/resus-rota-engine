@@ -52,9 +52,9 @@ def normalize_fixed(config, year, month, fixed):
     it stands and puts the record on top of it.
 
     What is still refused is what would put a person somewhere he cannot be - an
-    unknown doctor, an unknown shift code, a day he is unavailable, absent or on
-    leave - and a doctor fixed twice on one day with two different codes, which is a
-    contradiction in the record itself rather than a rule the month breaks.
+    unknown doctor, an unknown shift code, a day he is unavailable - and a doctor
+    fixed twice on one day with two different codes, which is a contradiction in
+    the record itself rather than a rule the month breaks.
     """
     if fixed is None:
         return []
@@ -67,17 +67,6 @@ def normalize_fixed(config, year, month, fixed):
     n_days = calendar.monthrange(year, month)[1]
     dates = [f'{year:04d}-{month:02d}-{d:02d}' for d in range(1, n_days + 1)]
     date_index = {ds: k for k, ds in enumerate(dates)}
-    # A day he is out is a day he cannot be fixed on, whichever record says so: his
-    # unavailable dates, an absence, or an approved leave (rules 25, 27 and 67).
-    # This read only `unavailableDates`, so a pin landed inside a leave and the
-    # month was built on top of it.
-    out_days = {}
-    for doc in doctors:
-        why = {ds: 'is unavailable that day'
-               for ds in (doc.get('unavailableDates') or [])}
-        for ds in absent_days(doc, year, month, dates):
-            why.setdefault(ds, 'is on leave or absent that day')
-        out_days[doc.get('id')] = why
     seen = {}
     out = []
     for position, item in enumerate(fixed):
@@ -102,8 +91,11 @@ def normalize_fixed(config, year, month, fixed):
             wd = datetime.date(year, month, date_index[ds] + 1).isoweekday()
             if wd in weekend_wd:
                 raise ValueError(f'{where}: {doc_id} does not work weekends')
-        if ds in out_days[doc_id]:
-            raise ValueError(f'{where}: {doc_id} {out_days[doc_id][ds]}')
+        left = doc.get('leftDate')
+        if (ds in (doc.get('unavailableDates') or [])
+                or ds in absent_days(doc, year, month, dates)
+                or (left and ds > left)):
+            raise ValueError(f'{where}: {doc_id} is unavailable that day')
         key = (doc_id, ds)
         if key in seen and seen[key] != code:
             raise ValueError(f'{where}: {doc_id} is fixed twice that day '
@@ -145,155 +137,6 @@ def _pins_as_fixed(config, year, month):
     return out
 
 
-def record_breaches(config, year, month, fixed_list, last_shift=None):
-    """What the record itself breaks (rule 27 against rules 38, 41 and 44).
-
-    A day already worked is not renegotiated: the engine places the rest of the
-    month around it and does not ask the solver to make the month impossible. So
-    the record is measured here instead, and every breach is named with its rule,
-    its doctor and its date - a month that carries a record the rules would
-    refuse says so, and a month that cannot be built says which record did it.
-    """
-    codes = {c['code']: {'code': c['code'], 'start': hhmm(c['start']),
-                         'end': hhmm(c['end']),
-                         'night': bool(c.get('night', False))}
-             for c in config.get('shiftCodes', [])}
-    rules = config.get('rules', {})
-    min_rest = rules.get('minRestHours', 11)
-    max_run = rules.get('maxConsecutiveShifts', 5)
-    max_nights = rules.get('maxConsecutiveNights', 4)
-    night_start = hhmm(rules.get('nightStart', '18:00'))
-    night_end = hhmm(rules.get('nightEnd', '05:00'))
-    dates = month_dates(year, month)
-    index = {ds: k for k, ds in enumerate(dates)}
-    max_hours_day = _minutes_in_hours(rules.get('maxHoursPerDay'))
-    max_hours_week = _minutes_in_hours(rules.get('maxHoursPerWeek'))
-    max_hours_month = _minutes_in_hours(rules.get('maxHoursPerMonth'))
-    no_hours = {c['code'] for c in config.get('shiftCodes', [])
-                if c.get('noHours')}
-    length = {}
-    for code, info in codes.items():
-        if code in no_hours:
-            length[code] = 0
-            continue
-        span = info['end'] - info['start']
-        length[code] = span + 24 * 60 if span <= 0 else span
-
-    def is_night(code):
-        info = codes.get(code)
-        if not info:
-            return False
-        if info.get('night'):
-            return True
-        return info['start'] >= night_start or info['start'] < night_end
-
-    held = {}
-    for item in fixed_list:
-        held.setdefault(item['doctorId'], {})[index[item['date']]] = item['code']
-
-    out = []
-    for doc_id, mine in sorted(held.items()):
-        for d in sorted(mine):
-            here, nxt = mine[d], mine.get(d + 1)
-            if nxt is None or here not in codes or nxt not in codes:
-                continue
-            prev_info, next_info = codes[here], codes[nxt]
-            if next_info['start'] < prev_info['start']:
-                out.append({'rule': 41, 'doctorId': doc_id, 'date': dates[d + 1],
-                            'detail': f'{here} on {dates[d]} then {nxt} on '
-                                      f'{dates[d + 1]}: the second starts earlier '
-                                      f'than the first'})
-            elif not rest_ok(prev_info, next_info, min_rest):
-                out.append({'rule': 41, 'doctorId': doc_id, 'date': dates[d + 1],
-                            'detail': f'{here} then {nxt} leaves less than '
-                                      f'{min_rest} h of rest'})
-        run = 0
-        for d in sorted(mine):
-            run = run + 1 if (d - 1) in mine else 1
-            if run > max_run:
-                out.append({'rule': 38, 'doctorId': doc_id, 'date': dates[d],
-                            'detail': f'{run} working days in a row against a cap '
-                                      f'of {max_run}'})
-                break
-        nights = 0
-        for d in sorted(mine):
-            if not is_night(mine[d]):
-                nights = 0
-                continue
-            nights = nights + 1 if (d - 1 in mine and is_night(mine[d - 1])) else 1
-            if nights > max_nights:
-                out.append({'rule': 38, 'doctorId': doc_id, 'date': dates[d],
-                            'detail': f'{nights} nights in a row against a cap of '
-                                      f'{max_nights}'})
-                break
-        # Rule 29: the hours caps count the record too, so a record that breaks one
-        # is named here instead of turning the month into a bare INFEASIBLE.
-        if max_hours_day:
-            for d in sorted(mine):
-                hours = length.get(mine[d], 0)
-                if hours > max_hours_day:
-                    out.append({'rule': 29, 'doctorId': doc_id, 'date': dates[d],
-                                'detail': f'{mine[d]} on {dates[d]} is '
-                                          f'{hours / 60:g} h against a cap of '
-                                          f'{max_hours_day / 60:g} h a day'})
-        if max_hours_week:
-            for d in sorted(mine):
-                week = [k for k in range(d - 6, d + 1) if k in mine]
-                hours = sum(length.get(mine[k], 0) for k in week)
-                if hours > max_hours_week:
-                    out.append({'rule': 29, 'doctorId': doc_id, 'date': dates[d],
-                                'detail': f'{hours / 60:g} h in the seven days to '
-                                          f'{dates[d]} against a cap of '
-                                          f'{max_hours_week / 60:g} h a week'})
-                    break
-        if max_hours_month:
-            hours = sum(length.get(code, 0) for code in mine.values())
-            if hours > max_hours_month:
-                out.append({'rule': 29, 'doctorId': doc_id,
-                            'date': dates[max(mine)],
-                            'detail': f'{hours / 60:g} h of record in the month '
-                                      f'against a cap of '
-                                      f'{max_hours_month / 60:g} h a month'})
-        tail = (last_shift or {}).get(doc_id) or {}
-        if tail and 0 in mine:
-            ended = _edge_time(tail.get('end'))
-            info = codes.get(mine[0])
-            began = _edge_start(dates[0], info['start']) if info else None
-            if ended is not None and began is not None:
-                gap = int((began - ended).total_seconds() / 60)
-                if gap < min_rest * 60:
-                    out.append({'rule': 41, 'doctorId': doc_id,
-                                'date': dates[0],
-                                'detail': f'the previous month ended at '
-                                          f'{tail.get("end")} and the record '
-                                          f'starts {mine[0]} on {dates[0]}: '
-                                          f'{gap} minutes of rest against '
-                                          f'{min_rest} h'})
-            if is_night(tail.get('code')) and not is_night(mine[0]):
-                out.append({'rule': 44, 'doctorId': doc_id, 'date': dates[0],
-                            'detail': 'the previous month ended on nights and the '
-                                      'record opens on a day shift'})
-            trailing = int(tail.get('trailingNights') or 0)
-            if trailing and is_night(mine[0]) and trailing + 1 > max_nights:
-                out.append({'rule': 38, 'doctorId': doc_id, 'date': dates[0],
-                            'detail': f'{trailing} nights carried from the '
-                                      f'previous month plus this one against a cap '
-                                      f'of {max_nights}'})
-    return out
-
-
-def _minutes_in_hours(value):
-    """An hours limit as whole minutes, or None when the department set none.
-
-    The shift lengths are minutes, so the limit is read in minutes too: flooring
-    each shift to whole hours counted an 8.5-hour shift as 8 and let a 40-hour week
-    carry 42.5 (rule 29).
-    """
-    if not value:
-        return None
-    return int(round(float(value) * 60))
-
-
 def _round_half_up(x):
     return int(x + 0.5)
 
@@ -315,33 +158,26 @@ def _is_date(value):
 
 
 def absent_days(doc, year, month, dates):
-    """The days a doctor is out of the month (rules 25 and 67).
+    """The days a doctor's own absence record takes out of the month (rule 67).
 
-    Two records say the same thing in two shapes and both are read: `absent` (an
-    absence the department states) and `leave` (an approved leave, which is what the
-    app sends). Each is a list of inclusive ranges, {from, to}; `to` may be left out
-    for a single day. A range whose end is before its start is not a range, so it is
-    refused with the field name and the reason, the same way the app refuses a leave
-    (rule 25). Reading only `absent` placed shifts inside a leave: the leave was in
-    the request and no constraint ever saw it.
+    `absent` is a list of inclusive ranges, {from, to}; `to` may be left out for a
+    single day. A range whose end is before its start is not a range, so it is
+    refused with the reason, the same way the app refuses a leave (rule 25).
     """
     out = set()
     doc_id = doc.get('id')
-    for field in ('absent', 'leave'):
-        for item in doc.get(field) or []:
-            if not isinstance(item, dict):
-                raise ValueError(
-                    f'doctor {doc_id}: {field} must be a list of {{from, to}}')
-            start = item.get('from')
-            end = item.get('to') or start
-            for value in (start, end):
-                if not _is_date(value):
-                    raise ValueError(
-                        f'doctor {doc_id}: {field} date {value!r} is not a date')
-            if end < start:
-                raise ValueError(f'doctor {doc_id}: {field} range {start} to {end} '
-                                 'ends before it starts')
-            out.update(ds for ds in dates if start <= ds <= end)
+    for item in list(doc.get('absent') or []) + list(doc.get('leave') or []):
+        if not isinstance(item, dict):
+            raise ValueError(f'doctor {doc_id}: absent must be a list of {{from, to}}')
+        start = item.get('from')
+        end = item.get('to') or start
+        for value in (start, end):
+            if not _is_date(value):
+                raise ValueError(f'doctor {doc_id}: absent date {value!r} is not a date')
+        if end < start:
+            raise ValueError(f'doctor {doc_id}: absent range {start} to {end} '
+                             'ends before it starts')
+        out.update(ds for ds in dates if start <= ds <= end)
     return out
 
 
@@ -370,36 +206,53 @@ def normalize_availability(config, year, month):
             # He joins after this month: he is in the department's list but has no
             # day here, so the month has no quota for him and no day to place him.
             blocked |= set(dates)
+        left = doc.get('leftDate')
+        if left:
+            if not _is_date(left):
+                raise ValueError(f'doctor {doc_id}: leftDate {left!r} is not a date')
+            blocked |= {ds for ds in dates if ds > left}
         out[doc_id] = {'start': start or first, 'blocked': blocked}
     return out
 
 
-def doctor_quota(doc, year, month, dates, blocked=None):
+def doctor_quota(doc, year, month, dates, blocked=None, prorated=False,
+                  keep_share_on_leave=False):
     """The number a doctor must achieve in this month (rules 17 and 68).
 
     A doctor with no start date in the month carries his own number unchanged: the
-    number is the record (rule 17).
-
-    A doctor who joins mid-month has his number computed over the days available to
-    him from his start date (rule 68 item 1). The app already does that arithmetic
-    and sends the result: it posts THIS month's number (`month_engine.dart:211-219`),
-    so a number that arrives beside a start date is the number for the part of the
-    month he is here. Pro-rating it again took a joiner's 10 to 5. `targetBasis`
-    names which number the payload carries, so the engine reads it instead of
-    guessing: `prorated` is used as it stands, `department` is the flat department
-    number and is pro-rated here. A payload that names neither, but carries a start
-    date, is read as the app's shape and used as it stands; `quotaBasis` in the
-    result says which reading was taken, per doctor.
+    number is the record (rule 17). A doctor who joins mid-month has his quota
+    computed over the days available to him from his start date, not over the days
+    that are left (rule 68 item 1) - the method rule 46 used for a joiner, kept
+    while 46's rebuild instruction is superseded.
     """
     target = int(doc.get('targetShifts') or 0)
     start = doc.get('startDate')
-    stated = doc.get('targetBasis')
-    if stated not in (None, 'prorated', 'department'):
-        raise ValueError(f"doctor {doc.get('id')}: targetBasis {stated!r} is neither "
-                         "'prorated' nor 'department'")
-    if stated != 'department':
-        # The number arrived for this month: used as it stands (rule 17).
+    left = doc.get('leftDate')
+    # rules.targetsAlreadyProrated: the client sends the number already reduced,
+    # so it is taken as it is and never reduced a second time.
+    if prorated:
         return target
+    if left and left < dates[-1]:
+        active = [ds for ds in dates
+                  if ds <= left and (not start or ds >= start)]
+        return _round_half_up(target * len(active) / len(dates))
+    if not start:
+        # A decision of 30 December 2026, approved by the head in his own words:
+        # leave days lower the number exactly as a late start and an early exit
+        # already do. A doctor on leave for half the month cannot work the number
+        # written for a whole one, and an unreachable number used to be paid for
+        # with empty posts. The exception - a doctor on leave keeps his full share
+        # because he will make it up - is the department's setting and is off
+        # unless the department says otherwise; with it on the number stays and
+        # the month reports the shortfall rather than hiding it.
+        if keep_share_on_leave or blocked is None:
+            return target
+        available = [ds for ds in dates if ds not in blocked]
+        if not available:
+            return 0
+        if len(available) == len(dates):
+            return target
+        return _round_half_up(target * len(available) / len(dates))
     if blocked is None:
         blocked = set(doc.get('unavailableDates') or []) | absent_days(
             doc, year, month, dates)
@@ -410,25 +263,6 @@ def doctor_quota(doc, year, month, dates, blocked=None):
         return 0
     from_start = [ds for ds in month_available if ds >= start]
     return _round_half_up(target * len(from_start) / len(month_available))
-
-
-def quota_basis(doc):
-    """How this month's number was arrived at, said in the result per doctor.
-
-    Rule 68 item 1 is the only place the engine does this arithmetic, and after a
-    second pro-ration the number was invisible: the month was held to 5 and nothing
-    said why. This is the sentence the reader gets instead.
-    """
-    start = doc.get('startDate')
-    stated = doc.get('targetBasis')
-    if not start:
-        return 'flat: the number is the record (rule 17)'
-    if stated == 'prorated':
-        return 'prorated by the app over the days he is here (rule 68)'
-    if stated == 'department':
-        return 'prorated by the engine over the days from his start date (rule 68)'
-    return ('taken as prorated by the app: a start date arrived with the number and '
-            'no targetBasis said otherwise (rule 68)')
 
 
 def day_cover(config, year, month, dates):
@@ -449,55 +283,14 @@ def day_cover(config, year, month, dates):
             continue
         wd = datetime.date(year, month, d + 1).isoweekday()
         out.append(list(weekday.get(str(wd)) or []))
-    # Rule 21: the cover is the department's own statement, so a code it names has
-    # to be a shift it has. A code that is not reached `codes[code]` later and the
-    # service answered with a bare KeyError; the day and the code are named here
-    # instead, before anything is built.
-    known = {c['code'] for c in config.get('shiftCodes', [])}
-    for d, day in enumerate(out):
-        for code in day:
-            if code not in known:
-                has = ', '.join(sorted(known)) if known else 'no shift codes at all'
-                raise ValueError(f'the cover for {dates[d]} names an unknown shift '
-                                 f'code {code!r}: the department has {has}')
     return out
 
 
 def month_capacity(config, year, month, dates=None):
     dates = dates or month_dates(year, month)
-    return sum(doctor_quota(doc, year, month, dates)
+    prorated = bool((config.get('rules') or {}).get('targetsAlreadyProrated'))
+    return sum(doctor_quota(doc, year, month, dates, prorated=prorated)
                for doc in config.get('doctors', []))
-
-
-def holiday_days(config, year, month, dates):
-    """The holidays the department set, as days of this month (rules 25 and 36).
-
-    `holidays` arrives as dates, or as inclusive ranges {from, to}; the board writes
-    a single day and an approval carries a range, so both are read. A holiday is
-    spread like a weekend day (rule 36), which is how the app's own validator counts
-    it (`validator.dart:1067`): the engine counted it nowhere, so one doctor could
-    take every holiday of the month and nothing noticed.
-
-    It is not a weekend for the weekend rule itself (rule 25). A doctor who does not
-    work weekends may still be given a holiday, because that rule is about the
-    weekend and a holiday is not one.
-    """
-    out = set()
-    for item in config.get('holidays') or []:
-        if isinstance(item, dict):
-            start = item.get('from')
-            end = item.get('to') or start
-            where = 'holiday range'
-        else:
-            start = end = item
-            where = 'holiday'
-        for value in (start, end):
-            if not _is_date(value):
-                raise ValueError(f'{where} {value!r} is not a date')
-        if end < start:
-            raise ValueError(f'{where} {start} to {end} ends before it starts')
-        out.update(ds for ds in dates if start <= ds <= end)
-    return out
 
 
 def normalize_overtime(config, year, month, overtime):
@@ -610,30 +403,45 @@ def shift_families(codes, boundary):
             for code, info in codes.items()}
 
 
-def normalize_previous_family(config, previous):
-    """The family each doctor ended the month before on (rule 44).
+def precedence_weights(nights, fairness, surplus, numbers):
+    """Rule 45's order, in arithmetic that cannot be beaten by a lower stage.
 
-    Sent by the client, because the engine cannot infer it: a month that ended on
-    days carries no nights to infer from. Absent, nothing is assumed - the month is
-    built exactly as it is built without the field, and the result says so.
+    Rule 45 (assets/rules/rules-v1.25.txt, line 169): coverage, then the numbers,
+    then the surplus, then the doctors' fairness, then the judgement, and no stage
+    skips the one before it. Fixed constants hold that order only while no lower
+    term can reach the gap to the term above it, and the constants the engine
+    carried did not: overtime fairness was weighted 100000 against 1000 for the
+    night deviation, so a fairness term could outrank the numbers it sits under,
+    and the surplus shared the numbers' own weight.
+
+    Each weight here is one more than the largest total the whole stage below it
+    can reach, so the order holds by construction rather than by luck. The four
+    arguments are those largest totals, in each stage's own units.
     """
-    if previous is None:
-        return {}
-    if not isinstance(previous, dict):
-        raise ValueError('previousFamily must be an object {doctorId: "morning"|"evening"}')
-    doc_ids = {doc.get('id') for doc in config.get('doctors', [])}
-    out = {}
-    for doc_id, family in previous.items():
-        if doc_id not in doc_ids:
-            raise ValueError(f'previousFamily names an unknown doctor {doc_id!r}')
-        if family not in ('morning', 'evening'):
-            raise ValueError(f'previousFamily for {doc_id} must be "morning" or '
-                             f'"evening", not {family!r}')
-        out[doc_id] = family
-    return out
+    w = {'nights': 1}
+    w['fairness'] = 1 + int(nights) * w['nights']
+    w['surplus'] = 1 + int(fairness) * w['fairness']
+    w['numbers'] = 1 + int(surplus) * w['surplus']
+    w['cover'] = 1 + int(numbers) * w['numbers']
+    return w
 
 
-def plan_surplus(config, year, month, surplus, extra=None, can_take=None):
+def fair_days(year, month, weekend_wd, holidays=None):
+    """The days fairness counts: the department's weekend, and the holidays.
+
+    Rule 25 (assets/rules/rules-v1.25.txt, line 108): "official holidays are a
+    list of dates in the panel, coloured, and counted in fairness like a weekend
+    day." The engine read weekendDays and never the holiday list, so a holiday was
+    a working day like any other and the fairness never saw it.
+    """
+    holidays = set(holidays or [])
+    n_days = calendar.monthrange(year, month)[1]
+    return [d for d in range(n_days)
+            if datetime.date(year, month, d + 1).isoweekday() in weekend_wd
+            or f'{year:04d}-{month:02d}-{d + 1:02d}' in holidays]
+
+
+def plan_surplus(config, year, month, surplus, extra=None):
     """Decide where the surplus posts go, before the solve.
 
     Rule 33 as amended: the surplus is capacity - cover, and the department's own
@@ -648,12 +456,6 @@ def plan_surplus(config, year, month, surplus, extra=None, can_take=None):
     and is fixed (rule 27), keyed (day, code). They are part of the requirement, so
     the surplus is capacity minus the cover minus those, and a fixed post is never
     planned a second time as a surplus post.
-
-    `can_take` is every (day, code) at least one doctor can actually work, from the
-    same availability the solver reads. The plan is decided before the solve, so
-    without it a surplus post could land on a day every doctor is out of, on a code
-    none of them may take - the solve then left it empty and the result said the
-    surplus was placed. A post with nowhere to go is left unplaced and named.
     """
     codes = [c['code'] for c in config.get('shiftCodes', [])]
     code_order = {c: i for i, c in enumerate(codes)}
@@ -682,6 +484,9 @@ def plan_surplus(config, year, month, surplus, extra=None, can_take=None):
         # having its extras silently dropped while its doctors finish short.
         dist = list(codes)
     order = surplus.get('order') or []
+    # Rule 33: the department's order may name a code a day's cover does not
+    # carry. rules.surplusOutsideCover (default true) lets that post be placed.
+    outside = (config.get('rules') or {}).get('surplusOutsideCover', True)
     for row in order:
         if not isinstance(row, dict):
             raise ValueError('surplus.order must be a list of {code, weekday}')
@@ -711,8 +516,7 @@ def plan_surplus(config, year, month, surplus, extra=None, can_take=None):
         lands on the first code of the day and the code gap runs to the whole
         surplus, which the head reads as unfair even though the days are even.
         """
-        options = [c for c in covers[d] if c in dist
-                   and (can_take is None or (d, c) in can_take)]
+        options = [c for c in covers[d] if c in dist]
         if not options:
             return None
         return min(options, key=lambda c: (per_code_count.get(c, 0),
@@ -731,11 +535,9 @@ def plan_surplus(config, year, month, surplus, extra=None, can_take=None):
                 break
             if datetime.date(year, month, d + 1).isoweekday() != row['weekday']:
                 continue
-            if code not in covers[d]:
+            if code not in covers[d] and not (outside and covers[d]):
                 continue
             if (d, code) in extra_pairs:
-                continue
-            if can_take is not None and (d, code) not in can_take:
                 continue
             slots.append((d, code))
             row_placed[position] += 1
@@ -762,8 +564,6 @@ def plan_surplus(config, year, month, surplus, extra=None, can_take=None):
                     break
                 if (d, code) in taken:
                     continue
-                if can_take is not None and (d, code) not in can_take:
-                    continue
                 slots.append((d, code))
                 taken.add((d, code))
                 per_day_count[d] = per_day_count.get(d, 0) + 1
@@ -784,14 +584,9 @@ def plan_surplus(config, year, month, surplus, extra=None, can_take=None):
             if len(slots) >= S:
                 break
             code = day_code(d)
-            # One surplus post per day and code, the same rule stages one and two
-            # keep: a second post on a slot already carrying one is a post with
-            # nowhere to go, and it is reported unplaced instead of stacked on a
-            # day that already has its extra.
-            if code is None or (d, code) in extra_pairs or (d, code) in taken:
+            if code is None or (d, code) in extra_pairs:
                 continue
             slots.append((d, code))
-            taken.add((d, code))
             per_day_count[d] = per_day_count.get(d, 0) + 1
             per_code_count[code] = per_code_count.get(code, 0) + 1
             fallback += 1
@@ -843,10 +638,272 @@ def _edge_start(date_str, minutes):
         datetime.timedelta(minutes=minutes)
 
 
+def validate_config(config):
+    """Refuse a setting that cannot be read, naming it."""
+    codes = []
+    for item in config.get('shiftCodes') or []:
+        for key in ('code', 'start', 'end'):
+            if not item.get(key):
+                raise ValueError(f'shiftCodes: an entry is missing {key!r}')
+        codes.append(item['code'])
+    if not codes:
+        raise ValueError('shiftCodes is empty')
+    known = set(codes)
+    for label in ('coverage', 'dayCover'):
+        for day, wanted in (config.get(label) or {}).items():
+            for code in wanted or []:
+                if code not in known:
+                    raise ValueError(f'{label}[{day}] names an unknown shift code {code!r}')
+    for doc in config.get('doctors') or []:
+        for code in doc.get('allowedCodes') or []:
+            if code not in known:
+                raise ValueError(f'doctor {doc.get("id")}: allowedCodes names an '
+                                 f'unknown shift code {code!r}')
+
+
+def _families(codes, rules, is_night):
+    """night, or morning / evening split at rules.familyBoundary (default 12:00)."""
+    edge = hhmm(rules.get('familyBoundary') or '12:00')
+    return {c: 'night' if is_night(c) else
+            ('morning' if info['start'] < edge else 'evening')
+            for c, info in codes.items()}
+
+
+def _shape_terms(m, x, work, pcode, codes, rules, is_night, D, n_days):
+    """The block settings as penalties: preferences, never a reason to fail.
+
+    Returns (expression, largest value it can reach). Each setting is read from
+    the department; one that is not set adds nothing. A block is consecutive
+    days on the same code.
+    """
+    terms, top = [], [0]
+
+    def excess(expr, limit, bound, name):
+        v = m.NewIntVar(0, bound, name)
+        m.Add(v >= expr - limit)
+        terms.append(v)
+        top[0] += bound
+
+    longest = rules.get('blockMaxDays')
+    max_blocks = rules.get('maxBlocks')
+    max_singles = rules.get('maxSingleDayBlocks')
+    max_switch = rules.get('maxFamilySwitches')
+    threshold = rules.get('daysOffBlockThreshold')
+    off_long = rules.get('daysOffPerLongBlock')
+    family = _families(codes, rules, is_night)
+    names = sorted(set(family.values()))
+    for i in range(D):
+        starts, singles = [], []
+        for d in range(n_days):
+            for c in pcode[d]:
+                s = m.NewBoolVar(f'bs_{i}_{d}_{c}')
+                prev = x.get((i, d - 1, c))
+                nxt = x.get((i, d + 1, c))
+                m.Add(s >= x[i, d, c] - (prev if prev is not None else 0))
+                starts.append(s)
+                if max_singles is not None:
+                    one = m.NewBoolVar(f'one_{i}_{d}_{c}')
+                    m.Add(one >= x[i, d, c] - (prev if prev is not None else 0)
+                          - (nxt if nxt is not None else 0))
+                    singles.append(one)
+                if longest and d + longest < n_days and all(
+                        (i, d + k, c) in x for k in range(longest + 1)):
+                    excess(sum(x[i, d + k, c] for k in range(longest + 1)),
+                           longest, 1, f'long_{i}_{d}_{c}')
+        # Fewer block starts means longer blocks (rules.blockTarget).
+        terms.extend(starts)
+        top[0] += len(starts)
+        if max_blocks is not None and starts:
+            excess(sum(starts), max_blocks, len(starts), f'blocks_{i}')
+        if max_singles is not None and singles:
+            excess(sum(singles), max_singles, len(singles), f'singles_{i}')
+        if threshold and off_long and off_long > 1:
+            for d in range(threshold, n_days - 1):
+                for k in range(1, min(off_long, n_days - d)):
+                    excess(sum(work[i, d - j] for j in range(1, threshold + 1))
+                           - work[i, d] + work[i, d + k],
+                           threshold, 1, f'rest_{i}_{d}_{k}')
+        if max_switch is not None and len(names) > 1:
+            last, switches = None, []
+            for d in range(n_days):
+                now = {f: m.NewBoolVar(f'fam_{i}_{d}_{f}') for f in names}
+                m.Add(sum(now.values()) <= 1)
+                for f in names:
+                    here = sum(x[i, d, c] for c in pcode[d] if family[c] == f)
+                    m.Add(now[f] >= here)
+                    if last is not None:
+                        m.Add(now[f] >= last[f] - work[i, d])
+                        sw = m.NewBoolVar(f'sw_{i}_{d}_{f}')
+                        others = sum(last[g] for g in names if g != f)
+                        m.Add(sw >= here + others - 1)
+                        switches.append(sw)
+                last = now
+            if switches:
+                excess(sum(switches), max_switch, len(switches), f'switch_{i}')
+    return sum(terms), top[0]
+
+
+def validate_month(config, year, month, result, last_shift=None, surplus=None):
+    """Check a finished month from its table and name every breach."""
+    rules = config.get('rules') or {}
+    codes = {c['code']: c for c in config.get('shiftCodes') or []}
+    doctors = config.get('doctors') or []
+    dates = month_dates(year, month)
+    weekend = set(config.get('weekendDays') or [5, 6])
+    out = []
+
+    def add(severity, rule, detail, doctor=None, date=None):
+        out.append({'severity': severity, 'rule': rule, 'detail': detail,
+                    'doctorId': doctor, 'date': date})
+
+    def span(code):
+        start, end = hhmm(codes[code]['start']), hhmm(codes[code]['end'])
+        return start, (end - start) % 1440 or 1440
+
+    def night(code):
+        start = hhmm(codes[code]['start'])
+        return bool(codes[code].get('night')) or (
+            start >= hhmm(rules.get('nightStart', '18:00'))
+            or start < hhmm(rules.get('nightEnd', '05:00')))
+
+    table = {ds: [] for ds in dates}
+    mine = {d.get('id'): {} for d in doctors}
+    for a in result.get('assignments') or []:
+        table[a['date']].append(a['code'])
+        if a['date'] in mine[a['doctorId']]:
+            add('hard', 45, 'two shifts in one day', a['doctorId'], a['date'])
+        mine[a['doctorId']][a['date']] = a['code']
+    for ds, wanted in zip(dates, day_cover(config, year, month, dates)):
+        for code in sorted(set(wanted)):
+            missing = wanted.count(code) - table[ds].count(code)
+            if missing > 0:
+                add('hard', 20, f'{missing} {code} post(s) empty', date=ds)
+
+    availability = normalize_availability(config, year, month)
+    family = _families(codes_info(codes), rules, night)
+    min_rest = rules.get('minRestHours', 11) * 60
+    max_run = rules.get('maxConsecutiveShifts', 5)
+    max_nights = rules.get('maxConsecutiveNights', 4)
+    for doc in doctors:
+        who = doc.get('id')
+        days = mine[who]
+        info = availability[who]
+        tail = (last_shift or {}).get(who) or {}
+        run = int(tail.get('trailingWorkDays') or 0)
+        nights = int(tail.get('trailingNights') or 0)
+        ended = _edge_time(tail.get('end'))
+        previous = None
+        for k, ds in enumerate(dates):
+            code = days.get(ds)
+            if code is None:
+                run = nights = 0
+                previous = None
+                continue
+            if ds < info['start'] or ds in info['blocked']:
+                add('hard', 25, 'works while unavailable', who, ds)
+            if doc.get('allowedCodes') and code not in doc['allowedCodes']:
+                add('hard', 24, f'{code} is not allowed', who, ds)
+            if doc.get('worksWeekends') is False and \
+                    datetime.date.fromisoformat(ds).isoweekday() in weekend:
+                add('hard', 25, 'works a weekend', who, ds)
+            start, length = span(code)
+            if k == 0 and ended is not None:
+                gap = (_edge_start(ds, start) - ended).total_seconds() / 60
+                if gap < min_rest:
+                    add('hard', 41, 'rest across the month edge', who, ds)
+            if previous is not None:
+                p_start, p_length = span(previous)
+                if 1440 + start - (p_start + p_length) < min_rest:
+                    add('hard', 41, f'short rest after {previous}', who, ds)
+                if rules.get('noBackwardShiftWithoutDayOff', True) \
+                        and start < p_start:
+                    add('hard', 41, f'{previous} then {code} without a day off', who, ds)
+            run += 1
+            nights = nights + 1 if night(code) else 0
+            if run > max_run:
+                add('hard', 38, f'{run} days in a row', who, ds)
+            if nights > max_nights:
+                add('hard', 38, f'{nights} nights in a row', who, ds)
+            previous = code
+        minutes = [span(days[ds])[1]
+                   if ds in days and not codes[days[ds]].get('noHours') else 0
+                   for ds in dates]
+        # A ceiling of hours is a setting, not a rule: rules 11 and 39 keep the
+        # ceilings reported and out of the hard set, and the document sets no
+        # maximum of hours at all. It is measured against its own setting name so
+        # the screen can say which one, and it never makes a month unclean.
+        for key, windows in (
+                ('maxHoursPerDay', minutes),
+                ('maxHoursPerWeek', [sum(minutes[k:k + 7])
+                                     for k in range(len(dates) - 6)]),
+                ('maxHoursPerMonth', [sum(minutes)])):
+            if rules.get(key) and max(windows) > rules[key] * 60:
+                out.append({'severity': 'soft', 'rule': 0, 'setting': key,
+                            'detail': f'{max(windows) / 60:.1f}h over {key}',
+                            'doctorId': who, 'date': None})
+        # Rule 29: the floor in hours is a check on the number, compared to the
+        # panel's minimum and reported as a warning when a doctor falls under it.
+        # A code with no hours adds nothing (rule 29, second paragraph).
+        floor_hours = rules.get('minHoursPerMonth')
+        if floor_hours:
+            worked_hours = sum(minutes)
+            if worked_hours < floor_hours * 60:
+                add('soft', 29, f'{worked_hours / 60:.1f}h under a floor of '
+                                f'{floor_hours}h', who)
+
+        quota = doctor_quota(doc, year, month, dates, info['blocked'],
+                             bool(rules.get('targetsAlreadyProrated')),
+                             bool(rules.get('keepFullShareOnLeave')))
+        if len(days) != quota:
+            add('hard', 23, f'{len(days)} shifts against a number of {quota}', who)
+
+        worked = [(k, days[ds]) for k, ds in enumerate(dates) if ds in days]
+        if not worked:
+            continue
+        blocks = []
+        for k, code in worked:
+            if blocks and blocks[-1][-1] == (k - 1, code):
+                blocks[-1].append((k, code))
+            else:
+                blocks.append([(k, code)])
+        singles = sum(1 for b in blocks if len(b) == 1)
+        switches = sum(family[a[1]] != family[b[1]]
+                       for a, b in zip(worked, worked[1:]))
+        for key, value, rule, label in (
+                ('maxBlocks', len(blocks), 40, 'blocks'),
+                ('maxSingleDayBlocks', singles, 40, 'single-day blocks'),
+                ('blockMaxDays', max(map(len, blocks)), 37, 'days in the longest block'),
+                ('maxFamilySwitches', switches, 44, 'family switches')):
+            if rules.get(key) is not None and value > rules[key]:
+                add('soft', rule, f'{value} {label}, the limit is {rules[key]}', who)
+
+    for code, count in _surplus_missing(config, year, month, surplus,
+                                        table, dates).items():
+        add('soft', 33, f'{count} planned surplus {code} post(s) not placed')
+    return out
+
+
+def codes_info(codes):
+    return {c: {'start': hhmm(v['start'])} for c, v in codes.items()}
+
+
+def _surplus_missing(config, year, month, surplus, table, dates):
+    wanted = {}
+    covers = day_cover(config, year, month, dates)
+    for d, code in plan_surplus(config, year, month, surplus)['slots']:
+        wanted[(d, code)] = wanted.get((d, code), 0) + 1
+    missing = {}
+    for (d, code), count in wanted.items():
+        have = table[dates[d]].count(code) - covers[d].count(code)
+        if have < count:
+            missing[code] = missing.get(code, 0) + count - max(have, 0)
+    return missing
+
+
 def _solve_once(config, year, month, time_limit=60.0, seed=None,
                 carried_nights=None, cover_slack=False, numbers_hard=False,
                 fixed=None, surplus=None, overtime=None, allow_uncovered=None,
-                previous_family=None, last_shift=None):
+                last_shift=None):
     codes = {c['code']: {'code': c['code'], 'start': hhmm(c['start']),
                          'end': hhmm(c['end']),
                          'noHours': bool(c.get('noHours', False)),
@@ -855,6 +912,7 @@ def _solve_once(config, year, month, time_limit=60.0, seed=None,
     doctors = config['doctors']
     rules = config.get('rules', {})
     min_rest = rules.get('minRestHours', 11)
+    no_backward = rules.get('noBackwardShiftWithoutDayOff', True)
     max_run = rules.get('maxConsecutiveShifts', 5)
     max_nights = rules.get('maxConsecutiveNights', 4)
     night_start = hhmm(rules.get('nightStart', '18:00'))
@@ -875,15 +933,6 @@ def _solve_once(config, year, month, time_limit=60.0, seed=None,
         fixed_counts[key] = fixed_counts.get(key, 0) + 1
     fixed_pairs = {(doc_index[item['doctorId']], date_index[item['date']],
                     item['code']) for item in fixed_list}
-    # The days each doctor already holds a record on, and the code of it. Rule 27:
-    # a record is not renegotiated, so a cap counts only the days the record
-    # leaves free - and the record's own breaches are measured and named by
-    # `record_breaches` instead of being enforced into an impossible month.
-    fixed_days = {}
-    fixed_code_of = {}
-    for (i, d, c) in fixed_pairs:
-        fixed_days.setdefault(i, set()).add(d)
-        fixed_code_of[(i, d)] = c
     # The codes a day asks for, in a fixed order. set() over strings follows the
     # process hash seed, so the same request built a different month each run.
     pcode = [sorted(set(day) | {c for (d, c) in fixed_counts if d == k})
@@ -894,6 +943,12 @@ def _solve_once(config, year, month, time_limit=60.0, seed=None,
     fixed_over_cover = {key: count - posts[key[0]].count(key[1])
                         for key, count in fixed_counts.items()
                         if count > posts[key[0]].count(key[1])}
+    plan = plan_surplus(config, year, month, surplus, extra=fixed_over_cover)
+    planned = {}
+    for d, code in plan['slots']:
+        planned[(d, code)] = planned.get((d, code), 0) + 1
+    pcode = [sorted(set(pcode[k]) | {c for (d, c) in planned if d == k})
+             for k in range(n_days)]
 
     # Rules 30 to 32: capacity is the sum of the numbers the doctors must achieve
     # (a joiner's number prorated over the days he is there, rule 68), requirement
@@ -902,15 +957,24 @@ def _solve_once(config, year, month, time_limit=60.0, seed=None,
     # a shift he was not set: it is a gap the overtime card may fill (rules 26 and
     # 35), and failing that a set of posts left empty and reported (rule 32).
     availability = normalize_availability(config, year, month)
+    keep_share = bool(rules.get('keepFullShareOnLeave'))
     quotas = {doc.get('id'): doctor_quota(doc, year, month, dates,
-                                          availability[doc.get('id')]['blocked'])
+                                          availability[doc.get('id')]['blocked'],
+                                      bool(rules.get('targetsAlreadyProrated')),
+                                      keep_share)
               for doc in doctors}
     capacity = sum(quotas.values())
     requirement = (sum(len(p) for p in posts)
                    + sum(fixed_over_cover.values()))
     gap = requirement - capacity
     card = normalize_overtime(config, year, month, overtime)
-    carried_family = normalize_previous_family(config, previous_family)
+    # A decision of 30 December 2026: previousFamily is gone from the API. The app
+    # never sent it - the request carries lastShift (month_engine.dart:228 and
+    # :310), and lastShiftPayload sends each doctor's last {date, code, end}, so
+    # the family a month ended on is derived from the code that was worked. A
+    # parameter a caller can set and nothing reads is a trap: someone sets it and
+    # believes it worked. Nothing is lost: the family still reaches the engine,
+    # through lastShift, and rule 44's ordering is priced where it always was.
     if gap <= 0:
         # No gap, no overtime: the card is not read for placement at all.
         card = dict(card, mode=None, days=[], perDoctor={})
@@ -928,11 +992,6 @@ def _solve_once(config, year, month, time_limit=60.0, seed=None,
             return True
         s = codes[code]['start']
         return s >= night_start or s < night_end
-
-    def fixed_night(i, d):
-        """True when the record on that doctor-day is a night shift."""
-        code = fixed_code_of.get((i, d))
-        return bool(code) and is_night(code)
 
     m = cp_model.CpModel()
     D = len(doctors)
@@ -955,34 +1014,10 @@ def _solve_once(config, year, month, time_limit=60.0, seed=None,
     # absorb a per-day allowance is gone. cover_slack is the older mode that lets
     # the cover give a post away; it keeps its own variable and the service never
     # asks for it.
-    # Where a surplus post can go is only half the question: it also has to be a
-    # place somebody can work. This is the same availability, weekend rule and code
-    # list the constraints below use, read once so the plan cannot choose a day the
-    # solver will refuse.
-    weekend_days_set = set(config.get('weekendDays') or [5, 6])
-    can_take = set()
-    for i, doc in enumerate(doctors):
-        info = availability[doc.get('id')]
-        allowed = doc.get('allowedCodes') or []
-        no_weekends = doc.get('worksWeekends') is False
-        for d in range(n_days):
-            if dates[d] in info['blocked']:
-                continue
-            if no_weekends and datetime.date(
-                    year, month, d + 1).isoweekday() in weekend_days_set:
-                continue
-            for c in pcode[d]:
-                if allowed and c not in allowed:
-                    continue
-                can_take.add((d, c))
-    plan = plan_surplus(config, year, month, surplus,
-                        extra=fixed_over_cover, can_take=can_take)
-    planned = {}
-    for d, code in plan['slots']:
-        planned[(d, code)] = planned.get((d, code), 0) + 1
     extras = {}
     give = {}
     uncovered = {}
+    open_cover = []
     for d in range(n_days):
         for c in pcode[d]:
             need = posts[d].count(c)
@@ -1011,6 +1046,13 @@ def _solve_once(config, year, month, time_limit=60.0, seed=None,
                 u = m.NewIntVar(0, target, f'uncovered_{d}_{c}')
                 uncovered[d, c] = u
                 m.Add(sum(holders) + u == target)
+                # An empty cover post costs more than an empty surplus post.
+                if planned.get((d, c), 0):
+                    v = m.NewIntVar(0, target, f'open_cover_{d}_{c}')
+                    m.Add(v >= u - planned[(d, c)])
+                    open_cover.append(v)
+                else:
+                    open_cover.append(u)
             else:
                 m.Add(sum(holders) == target)
 
@@ -1053,22 +1095,14 @@ def _solve_once(config, year, month, time_limit=60.0, seed=None,
                         m.Add(x[i, d, c] == 0)
 
     for i in range(D):
-        held = fixed_days.get(i, set())
         for s in range(n_days - max_run):
-            days_in = range(s, s + max_run + 1)
-            record = sum(1 for d in days_in if d in held)
-            free = [work[i, d] for d in days_in if d not in held]
-            if free:
-                m.Add(sum(free) <= max(0, max_run - record))
+            m.Add(sum(work[i, s + k] for k in range(max_run + 1)) <= max_run)
         for s in range(n_days - max_nights):
-            days_in = range(s, s + max_nights + 1)
-            record_nights = sum(1 for d in days_in if fixed_night(i, d))
-            window = [x[i, d, c] for d in days_in
+            window = [x[i, d, c] for d in range(s, s + max_nights + 1)
                       for c in pcode[d]
-                      if (i, d, c) in x and is_night(c)
-                      and (i, d, c) not in fixed_pairs]
+                      if (i, d, c) in x and is_night(c)]
             if window:
-                m.Add(sum(window) <= max(0, max_nights - record_nights))
+                m.Add(sum(window) <= max_nights)
 
     # ---- The month edge ---------------------------------------------------
     # Rule 16: the month before is read, not typed. Rule 41: rest is the gap
@@ -1109,43 +1143,47 @@ def _solve_once(config, year, month, time_limit=60.0, seed=None,
             for c in pcode[0]:
                 if (i, 0, c) not in x:
                     continue
-                if (i, 0, c) in fixed_pairs:
-                    # The first day is already worked: the edge is measured on
-                    # the record by `record_breaches`, not enforced over it.
-                    continue
                 if ended is not None:
                     # Rule 41: minutes from the shift that ended the previous
                     # month to this one's first shift, on the clock.
                     began = _edge_start(dates[0], codes[c]['start'])
                     if began is not None:
                         gap = (began - ended).total_seconds() / 60
-                        if gap < min_rest * 60:
+                        # A fixed post on the first day is the head's own record
+                        # (rule 27): the rest it breaks is reported, not used to
+                        # make the month impossible.
+                        if gap < min_rest * 60 and (i, 0, c) not in fixed_pairs:
                             m.Add(x[i, 0, c] == 0)
-                # Rule 44: a month that ended on nights opens on nights, so his
-                # first shift here cannot be a day shift.
-                if is_night(tail.get('code')) and not is_night(c):
+                prev_code = codes.get(tail.get('code'))
+                day_before = (datetime.date(year, month, 1)
+                              - datetime.timedelta(days=1)).isoformat()
+                if (no_backward and prev_code and tail.get('date') == day_before
+                        and codes[c]['start'] < prev_code['start']
+                        and (i, 0, c) not in fixed_pairs):
                     m.Add(x[i, 0, c] == 0)
+                # Rule 44: a month that ended on nights opens on nights. That is
+                # a preference, not a prohibition: the rule says the gathering
+                # "moves with it when fairness takes precedence" (43 and 44), the
+                # real rest between a night and the next morning is rule 41's
+                # arithmetic and is already enforced by rest_ok above, and rule 45
+                # puts the cover above the fairness stage. The switch is counted
+                # and priced in _shape_terms, so a month that opens on the wrong
+                # family still builds and the cost is reported.
 
             # Rule 38, nights: the run already has trailing_nights behind it.
-            held = fixed_days.get(i, set())
             allowed_nights = max(0, max_nights - trailing_nights)
-            edge_night_days = range(0, min(allowed_nights + 1, n_days))
-            record_nights = sum(1 for d in edge_night_days
-                                if fixed_night(i, d))
             nights_window = [x[i, d, c]
-                             for d in edge_night_days
+                             for d in range(0, min(allowed_nights + 1, n_days))
                              for c in pcode[d]
-                             if (i, d, c) in x and is_night(c)
-                             and (i, d, c) not in fixed_pairs]
+                             if (i, d, c) in x and is_night(c)]
             if nights_window:
-                m.Add(sum(nights_window) <= max(0, allowed_nights - record_nights))
+                m.Add(sum(nights_window) <= allowed_nights)
             # Rule 38, working days: the same for the run of days.
             allowed_work = max(0, max_run - trailing_work)
-            edge_days = range(0, min(allowed_work + 1, n_days))
-            record_work = sum(1 for d in edge_days if d in held)
-            work_window = [work[i, d] for d in edge_days if d not in held]
+            work_window = [work[i, d]
+                           for d in range(0, min(allowed_work + 1, n_days))]
             if work_window:
-                m.Add(sum(work_window) <= max(0, allowed_work - record_work))
+                m.Add(sum(work_window) <= allowed_work)
 
     # Rest, and the backward-shift rule: a shift may not start earlier than the
     # one worked the day before unless the doctor had a day off in between
@@ -1156,14 +1194,16 @@ def _solve_once(config, year, month, time_limit=60.0, seed=None,
             for cp in pcode[d]:
                 for cn in pcode[d + 1]:
                     if (i, d, cp) in x and (i, d + 1, cn) in x:
+                        # Two fixed posts on consecutive days are the head's own
+                        # record (rule 27). The live service honours them and
+                        # reports the rule they break; refusing the month instead
+                        # is the one thing a record must never cause. Everything
+                        # else still has to respect rest.
                         if ((i, d, cp) in fixed_pairs
                                 and (i, d + 1, cn) in fixed_pairs):
-                            # Two records are not renegotiated: the pair is
-                            # measured and named by `record_breaches`, and the
-                            # constraint here would only make the month
-                            # impossible without saying why.
                             continue
-                        backward = codes[cn]['start'] < codes[cp]['start']
+                        backward = (no_backward
+                                    and codes[cn]['start'] < codes[cp]['start'])
                         if backward or not rest_ok(codes[cp], codes[cn], min_rest):
                             m.Add(x[i, d, cp] + x[i, d + 1, cn] <= 1)
 
@@ -1180,48 +1220,18 @@ def _solve_once(config, year, month, time_limit=60.0, seed=None,
         if length <= 0:
             length += 24 * 60
         dur[code] = length
-    max_hours_day = _minutes_in_hours(rules.get('maxHoursPerDay'))
-    max_hours_week = _minutes_in_hours(rules.get('maxHoursPerWeek'))
-    max_hours_month = _minutes_in_hours(rules.get('maxHoursPerMonth'))
-    max_off_row = rules.get('maxDaysOffInRow')
-    off_viol = []
-    for i in range(D):
-        terms_all = [(d, c) for d in range(n_days) for c in pcode[d]
-                     if (i, d, c) in x]
-        if max_hours_day:
-            for d in range(n_days):
-                terms = [(dd, c) for (dd, c) in terms_all if dd == d]
-                if terms:
-                    m.Add(sum(dur[c] * x[i, dd, c]
-                              for (dd, c) in terms) <= max_hours_day)
-        if max_hours_week:
-            for start in range(0, n_days - 6):
-                terms = [(dd, c) for (dd, c) in terms_all
-                         if start <= dd < start + 7]
-                if terms:
-                    m.Add(sum(dur[c] * x[i, dd, c]
-                              for (dd, c) in terms) <= max_hours_week)
-        if max_hours_month:
-            m.Add(sum(dur[c] * x[i, dd, c]
-                      for (dd, c) in terms_all) <= max_hours_month)
-        # Rule 39's days-off cap is soft: a run longer than the setting is a
-        # breach the month reports, not a reason to refuse the month. It used to
-        # be read and never added to the model at all, so the setting promised
-        # something the month did not do. It is not hard because a doctor whose
-        # own number is smaller than the window cannot work his way out of it:
-        # measured 29 December 2026, six doctors with one on three shifts and
-        # scattered absences, a hard constraint answered INFEASIBLE about a month
-        # that exists - the same failure as the fairness bound above.
-        if max_off_row:
-            for s0 in range(n_days - int(max_off_row)):
-                # The run is measured on calendar days: a day of absence is part
-                # of the run, not a reason to drop the window. Exempting windows
-                # that held an absence made the counter report zero on a month
-                # where a doctor was off 26 days, which is the one number that
-                # must never be wrong.
-                v = m.NewBoolVar(f'off_viol_{i}_{s0}')
-                m.Add(sum(work[i, s0 + k] for k in range(int(max_off_row) + 1)) + v >= 1)
-                off_viol.append((i, s0, v))
+    # The hours ceilings (maxHoursPerDay, maxHoursPerWeek, maxHoursPerMonth) are
+    # NOT constraints. They were enforced here as hard inequalities and carried a
+    # citation to rule 29, which is the opposite rule: a MINIMUM of hours,
+    # compared to the panel's floor and reported as a warning. No rule in the
+    # document sets a maximum of hours at all. Rule 11 and rule 39 settle what a
+    # ceiling is for: the block ceilings and the days-off cap are reported and
+    # never make a month short, and the engine already treats them that way. The
+    # hours ceilings now follow the same shape - measured in validate_month and
+    # shown against their own setting name, never allowed to fail a month.
+        # Rule 39's days-off cap is reported, not enforced (rules 37 and 39, and
+        # rule 11: the engine does not relax or add of its own accord). The
+        # validator measures it and the month screen shows it.
 
     # A doctor's days already worked are hard (rule 27), so a month may find him
     # above his number whatever the card says. That excess is his overtime by rule
@@ -1272,6 +1282,31 @@ def _solve_once(config, year, month, time_limit=60.0, seed=None,
             if outside:
                 m.Add(sum(outside) <= max(target, pinned_outside.get(i, 0)))
 
+    # A decision of 30 December 2026, with no rule number: the overtime shift is
+    # a decision of the search, not a placement made after it. It was cited here
+    # as "rule 97"; the rules document has 81 rules and no 97, so the citation is
+    # a dated decision and never a rule. What it does: Each post a doctor could carry
+    # as overtime gets a flag, a doctor's flags add up to the overtime he carries,
+    # and a flag can only sit on a post the search gave him. The placement used to
+    # sort his posts after the solve, so the solver never saw where the overtime
+    # landed and the fairness it solved for was not the month it returned.
+    ot = {}
+    if gap > 0 and card['mode']:
+        for (i, d, c) in x:
+            if card['mode'] == 'days' and dates[d] not in card_days:
+                continue
+            if ot_cap[i] <= 0:
+                continue
+            v = m.NewBoolVar(f'ot_{i}_{d}_{c}')
+            m.Add(v <= x[i, d, c])
+            ot[i, d, c] = v
+        for i in range(D):
+            mine_terms = [v for (ii, d, c), v in ot.items() if ii == i]
+            if mine_terms:
+                m.Add(sum(mine_terms) == over[i])
+            else:
+                m.Add(over[i] == 0)
+
     nights = {}
     for i in range(D):
         terms = [x[i, d, c] for d in range(n_days) for c in pcode[d]
@@ -1300,15 +1335,24 @@ def _solve_once(config, year, month, time_limit=60.0, seed=None,
         total_nights[i] = v
     S = m.NewIntVar(0, D * (n_days + max(carried_vals or [0])), 'sum_nights')
     m.Add(S == sum(total_nights.values()))
-    # The deviation counts the nights carried from the month before as well as this
-    # month's, so its bound has to cover them: bounded by the month alone, a carried
-    # run pushed the required value past the bound and the model came back
-    # INFEASIBLE - a month reported impossible because it had a history.
-    maxdev = m.NewIntVar(0, D * (n_days + max(carried_vals or [0])),
-                         'max_deviation')
-    for i in range(D):
-        m.Add(maxdev >= D * total_nights[i] - S)
-        m.Add(maxdev >= S - D * total_nights[i])
+    # The fairness of the nights is measured over the doctors who can work one.
+    # It used to be measured over all of them, and one doctor whose codes are all
+    # daytime pinned the measure at the whole night total: dept-allowed-set has 8
+    # doctors and 62 nights, two of them day-only, and maxDeviationScaled sat at
+    # exactly 62 however evenly the other six were spread. A measure that cannot
+    # move is not a measure, and the engine was minimising a constant while one
+    # of those six came out four nights behind his identical colleagues.
+    allowed_by_doc = [set(doc.get('allowedCodes') or []) for doc in doctors]
+    night_eligible = sorted({i for (i, d, c) in x if is_night(c)
+                             and (not allowed_by_doc[i] or c in allowed_by_doc[i])})
+    Dn = len(night_eligible)
+    maxdev = m.NewIntVar(0, max(D, 1) * n_days, 'max_deviation')
+    if Dn >= 2:
+        for i in night_eligible:
+            m.Add(maxdev >= Dn * total_nights[i] - S)
+            m.Add(maxdev >= S - Dn * total_nights[i])
+    else:
+        m.Add(maxdev == 0)
 
     # Lexicographic, in the rule 45 order: the numbers first, then the cover
     # (an extra post is worse than a spare night), then fairness as min-max, and
@@ -1319,41 +1363,31 @@ def _solve_once(config, year, month, time_limit=60.0, seed=None,
     # and another nine. Only doctors who can actually take a weekend post are
     # counted, or the spread would be measured against a doctor who never works
     # one and force everyone else to zero.
-    holiday_set = holiday_days(config, year, month, dates)
-    holiday_idx = {date_index[ds] for ds in holiday_set}
-    weekend_days = [d for d in range(n_days)
-                    if datetime.date(year, month, d + 1).isoweekday() in weekend_wd]
-    # Rule 36: the holidays are spread with the weekend days, so the count a doctor
-    # carries is his weekend days plus his holidays.
-    spread_days = sorted(set(weekend_days) | holiday_idx)
+    weekend_days = fair_days(year, month, weekend_wd, config.get('holidays'))
+    weekend_codes = {c for d in weekend_days for c in pcode[d]}
     weekend_eligible = []
     for i, doc in enumerate(doctors):
-        allowed = doc.get('allowedCodes') or []
-        no_weekends = doc.get('worksWeekends') is False
-        mine = [d for d in spread_days
-                if not (no_weekends
-                        and datetime.date(year, month, d + 1).isoweekday() in weekend_wd)]
-        codes_here = {c for d in mine for c in pcode[d]}
-        if not codes_here:
+        if doc.get('worksWeekends') is False:
             continue
-        if allowed and not (set(allowed) & codes_here):
+        allowed = doc.get('allowedCodes') or []
+        if allowed and not (set(allowed) & weekend_codes):
             continue
         weekend_eligible.append(i)
     weekend_spread = None
-    if weekend_eligible and spread_days:
+    if weekend_eligible and weekend_days:
         wk = {}
         for i in range(D):
-            terms = [x[i, d, c] for d in spread_days for c in pcode[d]
+            terms = [x[i, d, c] for d in weekend_days for c in pcode[d]
                      if (i, d, c) in x]
-            v = m.NewIntVar(0, len(spread_days), f'weekend_{i}')
+            v = m.NewIntVar(0, len(weekend_days), f'weekend_{i}')
             m.Add(v == sum(terms))
             wk[i] = v
-        wk_max = m.NewIntVar(0, len(spread_days), 'weekend_max')
-        wk_min = m.NewIntVar(0, len(spread_days), 'weekend_min')
+        wk_max = m.NewIntVar(0, len(weekend_days), 'weekend_max')
+        wk_min = m.NewIntVar(0, len(weekend_days), 'weekend_min')
         for i in weekend_eligible:
             m.Add(wk_max >= wk[i])
             m.Add(wk_min <= wk[i])
-        weekend_spread = m.NewIntVar(0, len(spread_days), 'weekend_spread')
+        weekend_spread = m.NewIntVar(0, len(weekend_days), 'weekend_spread')
         m.Add(weekend_spread == wk_max - wk_min)
 
     # Overtime fairness (rules 12, 36 and 69): the gap fixes how many overtime
@@ -1362,34 +1396,53 @@ def _solve_once(config, year, month, time_limit=60.0, seed=None,
     # Only a month with a card and a gap has any overtime to share out; without
     # one the model is exactly the model it was before the card existed.
     ot_fairness = 0
+    ot_unit = 0
     if gap > 0 and card['mode']:
         ot_max = m.NewIntVar(0, max(gap, 1), 'ot_max')
         for i in range(D):
             m.Add(ot_max >= over[i])
-        ot_fairness = 100000 * ot_max
-    uncovered_total = sum(uncovered.values()) if uncovered else 0
+        ot_unit = ot_max
+    # Rule 74 clause 4: where a post has to stay empty, the department's
+    # emptyPostPriority says which are asked first, and the rule's default is that
+    # the nights are the last to be left. It was not read at all: the search left
+    # whichever post it liked, and the Enas month left C, B*, A, A*, C, B*. The
+    # weight is the post's place in that order - a post asked for first costs more
+    # to leave empty than one asked for last.
+    empty_order = rules.get('emptyPostPriority') or []
+    empty_weight = {}
+    for c in codes:
+        if empty_order and c in empty_order:
+            empty_weight[c] = len(empty_order) - empty_order.index(c)
+        else:
+            empty_weight[c] = 1 if is_night(c) else 2
+    uncovered_total = (sum(empty_weight[c] * u for (d, c), u in uncovered.items())
+                       if uncovered else 0)
 
+    shape, shape_max = _shape_terms(m, x, work, pcode, codes, rules, is_night,
+                                    D, n_days)
     give_cost = (sum(give.values()) + sum(extras.values())) if give else 0
+    fairness_max = (3 * n_days + D * n_days + shape_max + max(gap, 1)
+                    + max(carried_vals or [0]) * max(D, 1))
+    w = precedence_weights(nights=n_days * max(D, 1), fairness=fairness_max,
+                           surplus=requirement + len(plan['slots']),
+                           numbers=capacity + requirement + n_days * D)
+    cover_first = 1 + requirement + len(plan['slots'])
     m.Minimize(
-        1000000000 * uncovered_total
-        + 100000000 * give_cost
-        + 100000000 * sum(short.values())
-        + 100000000 * sum(over.values())
-        + ot_fairness
-        + 1000000 * sum(extras.values())
-        + 1000 * maxdev
-        + (1000 * weekend_spread if weekend_spread is not None else 0)
-        + 10 * spread
-        + sum(nights.values())
-        # Rule 39's breaches: a tie-break weight under every rule above, so the
-        # month is still built and the breach is reported rather than refused.
-        + (500 * sum(v for _, _, v in off_viol) if off_viol else 0)
+        w['cover'] * (cover_first * sum(open_cover) + uncovered_total)
+        + w['numbers'] * (sum(short.values()) + sum(over.values()))
+        + w['surplus'] * give_cost
+        + w['fairness'] * (maxdev + spread + ot_unit + shape
+                           + (weekend_spread if weekend_spread is not None else 0))
+        + w['nights'] * sum(nights.values())
     )
 
     solver = cp_model.CpSolver()
     solver.parameters.num_search_workers = 1
     solver.parameters.random_seed = seed if seed is not None else 0
-    solver.parameters.max_time_in_seconds = time_limit
+    # The deterministic limit stops the search at the same point every run; the
+    # wall clock is only a safety net.
+    solver.parameters.max_deterministic_time = time_limit
+    solver.parameters.max_time_in_seconds = time_limit * 2
     started = time.time()
     status = solver.Solve(m)
     elapsed = time.time() - started
@@ -1411,19 +1464,6 @@ def _solve_once(config, year, month, time_limit=60.0, seed=None,
         # of the previous month and the run he ended it on, so the boundary can
         # be read from the result instead of being taken on trust.
         'boundary': boundary,
-        # Rule 16 and rule 27: whether this attempt carried the month edge, and
-        # what the record itself breaks. A month that cannot be built says which
-        # record refused it instead of a bare INFEASIBLE.
-        'edgeApplied': bool(last_shift),
-        'fixedBreaches': record_breaches(config, year, month, fixed_list,
-                                         last_shift),
-        # Rule 68: the number each doctor is held to, and how it was arrived at. A
-        # number that was pro-rated twice was invisible in the result.
-        'quotaPerDoctor': quotas,
-        'quotaBasis': {doc.get('id'): quota_basis(doc) for doc in doctors},
-        # Rule 36: the holidays that were read, so a month built without them says
-        # so by carrying none.
-        'holidayDays': sorted(holiday_set),
         'nightsPerDoctor': {},
         'nightsSpread': None,
         'short': {},
@@ -1434,8 +1474,6 @@ def _solve_once(config, year, month, time_limit=60.0, seed=None,
         'uncoveredCount': 0,
         'surplusPerDay': plan['perDay'],
         'surplusPerCode': plan['perCode'],
-        'surplusPlanned': len(plan['slots']),
-        'surplusFilled': None,
         'surplusUnplaced': plan['unplaced'],
         'surplusFairnessGap': plan['gap'],
         'surplusOrder': plan['orderRows'],
@@ -1484,34 +1522,6 @@ def _solve_once(config, year, month, time_limit=60.0, seed=None,
         out['gavePosts'] = [{'date': dates[d], 'code': c, 'count': solver.Value(g)}
                             for (d, c), g in give.items() if solver.Value(g)]
         out['nightsSpread'] = solver.Value(spread)
-        if off_viol:
-            breaches = {}
-            for i, s0, v in off_viol:
-                if solver.Value(v):
-                    breaches.setdefault(doctors[i]['id'], []).append(dates[s0])
-            out['maxDaysOffBreaches'] = sum(len(v) for v in breaches.values())
-            out['maxDaysOffBreachedBy'] = breaches
-            out['maxDaysOffSetting'] = int(max_off_row)
-        # Rule 33: what the plan asked for and what the month actually worked. A
-        # post the plan put on a day and no doctor took is unplaced, whatever the
-        # plan's own arithmetic said.
-        assigned_at = {}
-        for item in out['assignments']:
-            key = (date_index[item['date']], item['code'])
-            assigned_at[key] = assigned_at.get(key, 0) + 1
-        filled = 0
-        for (d, c), count in planned.items():
-            spare = (assigned_at.get((d, c), 0) - posts[d].count(c)
-                     - fixed_over_cover.get((d, c), 0))
-            filled += max(0, min(count, spare))
-        out['surplusFilled'] = filled
-        out['surplusUnplaced'] = plan['unplaced'] + len(plan['slots']) - filled
-        if len(plan['slots']) > filled:
-            sentence = (f'{len(plan["slots"]) - filled} of the '
-                        f'{len(plan["slots"])} planned surplus posts found no '
-                        'doctor who could take them on the day the plan chose')
-            out['surplusNotice'] = (f'{out["surplusNotice"]} · {sentence}'
-                                    if out['surplusNotice'] else sentence)
         # Rule 44: the part of the month a doctor starts with is the family he
         # ended the month before on. Reported, not enforced: rule 45 puts gathering
         # after fairness, so a term for it can only break a tie the rules already
@@ -1525,25 +1535,9 @@ def _solve_once(config, year, month, time_limit=60.0, seed=None,
             'source': boundary_source}
         out['familySplit'] = ('not needed' if len(set(family.values())) < 2
                               else 'two families')
-        if carried_family:
-            order = {}
-            for i, doc in enumerate(doctors):
-                carried = carried_family.get(doc.get('id'))
-                if not carried:
-                    continue
-                worked = sorted(mine[i])
-                opens = family.get(mine[i][worked[0]]) if worked else None
-                order[doc['id']] = {'carried': carried, 'opensWith': opens,
-                                    'ok': opens == carried if opens else None}
-            out['previousFamily'] = carried_family
-            out['familyOrder'] = order
-            out['familyOrdering'] = 'reported'
-            out['familyOrderOk'] = all(v['ok'] for v in order.values()
-                                       if v['ok'] is not None)
-        else:
-            out['previousFamily'] = {}
-            out['familyOrder'] = {}
-            out['familyOrdering'] = 'absent'
+        # previousFamily is no longer accepted (decision of 30 December 2026), so
+        # there is no carried family to report. The edge is read from lastShift.
+        out['familyOrdering'] = 'from lastShift'
         if weekend_spread is not None:
             out['weekendSpread'] = solver.Value(weekend_spread)
             out['weekendsPerDoctor'] = {doctors[i]['id']: solver.Value(wk[i])
@@ -1633,22 +1627,26 @@ def _solve_once(config, year, month, time_limit=60.0, seed=None,
         # the ceiling rises to meet it.
         placed = []
         if gap > 0 and card['mode']:
-            day_totals = {}
-            for i in range(D):
-                for d in mine[i]:
-                    day_totals[d] = day_totals.get(d, 0) + 1
-            for i, doc in enumerate(doctors):
-                carried = solver.Value(over[i])
-                if not carried:
+            # The overtime decision of 30 December 2026 (no rule number): read the
+            # flags the search decided, and carry the facts an
+            # outside check needs - who is permitted on that post, the doctor's
+            # number, what he actually works - with no verdict: the engine does
+            # not certify its own fairness.
+            for (i, d, c), flag in sorted(ot.items()):
+                if not solver.Value(flag):
                     continue
-                his = [(d, c) for d, c in mine[i].items()
-                       if card['mode'] != 'days' or dates[d] in card_days]
-                # Deterministic and explainable: the overtime sits on the
-                # thinnest-covered days, earliest first.
-                his.sort(key=lambda dc: (day_totals.get(dc[0], 0), dc[0], dc[1]))
-                for d, c in his[:carried]:
-                    placed.append({'date': dates[d], 'code': c,
-                                   'doctorId': doc['id']})
+                doc = doctors[i]
+                permitted_here = sum(1 for j in range(D) if (j, d, c) in x)
+                worked = sum(solver.Value(x[i, dd, cc])
+                             for (dd, cc) in mine[i].items())
+                placed.append({'date': dates[d], 'code': c,
+                               'doctorId': doc['id'],
+                               'permittedOnPost': permitted_here,
+                               'quota': quotas[doc['id']],
+                               'worked': worked,
+                               'over': worked - quotas[doc['id']],
+                               'placedBy': 'the search',
+                               'verdict': None})
             placed.sort(key=lambda item: (item['date'], item['code'],
                                           item['doctorId']))
         if gap > 0:
@@ -1677,54 +1675,6 @@ def _solve_once(config, year, month, time_limit=60.0, seed=None,
                     refused.append({'doctorId': doc['id'], 'reason': reason})
             out['overtime'] = {'gap': gap, 'placed': placed, 'refused': refused,
                                'unfilled': unfilled}
-    else:
-        # Rule 51: a month that cannot be built says which constraint refused it,
-        # with the rule, the doctor and the day. A bare INFEASIBLE is not an
-        # answer a head can act on, and the app has nowhere to get one from.
-        breaches = out.get('fixedBreaches') or []
-        if status_name == 'UNKNOWN':
-            out['reason'] = (f'the solve ran out of time after {time_limit:g} s '
-                             f'without proving a month')
-        elif status_name == 'MODEL_INVALID':
-            out['reason'] = 'the model was rejected as invalid'
-        elif breaches:
-            first = breaches[0]
-            out['infeasible'] = dict(first)
-            out['reason'] = (
-                f"no month satisfies the rules: the fixed record breaks rule "
-                f"{first['rule']} for {first['doctorId']} on {first['date']} "
-                f"({first['detail']})")
-        elif requirement > capacity:
-            out['reason'] = (
-                f'no month satisfies the rules: the cover needs {requirement} '
-                f'shifts and the numbers add up to {capacity}')
-        else:
-            # Nothing in the record and no arithmetic gap explains it, so name the
-            # tightest limit that can be measured here rather than three at once: a
-            # doctor whose number is out of reach inside the run limit, or the plain
-            # fact that the limits and the cover contradict each other and none of
-            # them alone could be shown to be the one.
-            tight = None
-            for doc in doctors:
-                info = availability[doc.get('id')]
-                free = [d for d in range(n_days) if dates[d] not in info['blocked']]
-                bound = len(free) - len(free) // (max_run + 1)
-                quota = quotas[doc.get('id')]
-                if quota > bound and (tight is None or quota - bound > tight[1]):
-                    tight = (doc.get('id'), quota - bound, quota, bound)
-            if tight:
-                out['infeasible'] = {
-                    'rule': 38, 'doctorId': tight[0], 'date': None,
-                    'detail': f'his number {tight[2]} cannot be reached inside the '
-                              f'run limit: {tight[3]} shifts at most'}
-                out['reason'] = (
-                    f'no month satisfies the rules: rule 38 leaves {tight[0]} at '
-                    f'most {tight[3]} shifts against a number of {tight[2]}')
-            else:
-                out['reason'] = (
-                    f'no month satisfies the rules: {requirement} posts against '
-                    f'{capacity} of capacity, no record to blame, and none of the '
-                    f'limits alone could be shown to be the one')
     return out
 
 
@@ -1741,9 +1691,193 @@ def _better(candidate, current):
     return candidate if rank(candidate) < rank(current) else current
 
 
+
+def _quota_basis(doc, year, month, dates, blocked, prorated, keep_share):
+    """Why a doctor carries the number he carries, in a sentence.
+
+    The live service answers this with "flat: the number is the record (rule 17)"
+    and, for a late start, "taken as prorated by the app ... (rule 68)". Both are
+    true of that engine and neither is true of this one on leave: rule 17's number
+    is fixed by the department, and a decision of 30 December 2026, in the head's
+    own word, lowers it on leave days exactly as a late start and an early exit do.
+    So the sentence here says what this engine did, not what the other one did.
+    """
+    target = doc.get('targetShifts') or 0
+    left = doc.get('leftDate')
+    start = doc.get('startDate')
+    if prorated:
+        return 'taken as prorated by the app: the department marks its numbers as ' \
+               'already reduced (targetsAlreadyProrated)'
+    available = [ds for ds in dates if ds not in blocked]
+    if start and start > dates[0]:
+        return (f'lowered for a late start: {len(available)} of {len(dates)} days '
+                f'available (rule 68)')
+    if left and left < dates[-1]:
+        return (f'lowered for an early exit: {len(available)} of {len(dates)} days '
+                f'available (rule 68)')
+    if blocked and len(available) < len(dates):
+        if keep_share:
+            return ('kept at the record through leave: the department keeps a full '
+                    'share for a doctor who will make it up (keepFullShareOnLeave)')
+        return (f'lowered on leave days by the decision of 30 December 2026: '
+                f'{len(available)} of {len(dates)} days available, {target} -> '
+                f'{doctor_quota(doc, year, month, dates, blocked, prorated, keep_share)}')
+    return 'flat: the number is the record (rule 17)'
+
+
+
+def _days_off_breaches(assignments, dates, setting):
+    """Days off in a run longer than the department's setting, counted and named.
+
+    The arithmetic was read off the live service, not invented: with a setting of 1
+    and a doctor working three days in February it reported 21 days for him, and
+    that is exactly the sum of (run length - 1) over his four runs of days off -
+    counting each run's excess from its first day and leaving the last `setting`
+    days of the run alone. A run is any stretch of consecutive days with no shift,
+    including the stretches that touch the first and last day of the month.
+    """
+    if setting is None:
+        return 0, {}
+    worked = {}
+    for a in (assignments or []):
+        worked.setdefault(a['doctorId'], set()).add(a['date'])
+    index = {ds: k for k, ds in enumerate(dates)}
+    total, by_doctor = 0, {}
+    for who, mine in worked.items():
+        run = []
+        runs = []
+        for ds in dates:
+            if ds in mine:
+                if run:
+                    runs.append(run)
+                run = []
+            else:
+                run.append(ds)
+        if run:
+            runs.append(run)
+        over = []
+        for r in runs:
+            excess = len(r) - int(setting)
+            if excess > 0:
+                over.extend(r[:excess])
+        if over:
+            by_doctor[who] = over
+            total += len(over)
+    return total, by_doctor
+
+
+def _fixed_breaches(config, fixed):
+    """A fixed post the head wrote himself that breaks the order of the month.
+
+    The live service honours a fixed post and reports it rather than refusing the
+    month, naming the rule, the doctor, the date and what happened. Rule 41 is the
+    one it named: a shift that starts earlier than the one the day before it.
+    """
+    codes = {c['code']: c.get('start') or '' for c in config.get('shiftCodes', [])}
+    by_doctor = {}
+    for item in (fixed or []):
+        by_doctor.setdefault(item['doctorId'], {})[item['date']] = item['code']
+    out = []
+    for who, days in by_doctor.items():
+        ordered = sorted(days.items())
+        for (d1, c1), (d2, c2) in zip(ordered, ordered[1:]):
+            one, two = datetime.date.fromisoformat(d1), datetime.date.fromisoformat(d2)
+            if (two - one).days != 1:
+                continue
+            if codes.get(c2, '') < codes.get(c1, ''):
+                out.append({'rule': 41, 'doctorId': who, 'date': d2,
+                            'detail': f'{c1} on {d1} then {c2} on {d2}: '
+                                      f'the second starts earlier than the first'})
+    return out
+
+def _contract_fields(config, year, month, result, last_shift=None):
+    """The fields the app reads off a month, named as the live service names them.
+
+    Each one is here because the live service returned it on a department built to
+    make it take a value, and the value was read rather than guessed from the name.
+    Two fields the live service also returns are deliberately absent:
+    `fixedBreaches` - no probe populated it, so its meaning is unknown; and
+    `maxDaysOffBreaches`/`maxDaysOffBreachedBy` - the count could not be reproduced
+    from a controlled month, so the arithmetic is still unknown. `surplusFilled`
+    and `surplusPlanned` wait for a probe that sends a surplus.
+    """
+    rules = config.get('rules') or {}
+    dates = month_dates(year, month)
+    holidays = set(config.get('holidays') or [])
+    availability = normalize_availability(config, year, month)
+    doctors = config.get('doctors') or []
+    prorated = bool(rules.get('targetsAlreadyProrated'))
+    keep_share = bool(rules.get('keepFullShareOnLeave'))
+    out = {}
+    out['holidayDays'] = [ds for ds in dates if ds in holidays]
+    try:
+        out['fixedAssignments'] = normalize_fixed(
+            config, year, month, _pins_as_fixed(config, year, month) or None)
+    except ValueError:
+        out['fixedAssignments'] = []
+    out['maxDaysOffSetting'] = rules.get('maxDaysOffInRow')
+    quotas, basis = {}, {}
+    for doc in doctors:
+        who = doc.get('id')
+        blocked = availability[who]['blocked']
+        quotas[who] = doctor_quota(doc, year, month, dates, blocked, prorated,
+                                   keep_share)
+        basis[who] = _quota_basis(doc, year, month, dates, blocked, prorated,
+                                  keep_share)
+    out['quotaPerDoctor'] = quotas
+    out['quotaBasis'] = basis
+    tails = {d.get('id'): (last_shift or {}).get(d.get('id')) for d in doctors}
+    out['edgeApplied'] = bool(last_shift) and any(bool(t) for t in tails.values())
+    # The family a doctor carries into the month comes from the code of his last
+    # shift; a night is the evening family, anything else the morning one. Which
+    # word the app uses for each family is the one thing here taken on trust: a
+    # night shift arrives as "evening" from the app's own previousFamily field.
+    # The family of a shift is the app's own rule, not a guess: a shift whose start
+    # is before noon is the morning family and anything later is the evening family
+    # (src/lib/src/engine/fairness_stages.dart, validator.dart: startMin < 12*60 ?
+    # 'morning' : 'evening'). A night window would call an afternoon shift morning
+    # and disagree with the app on the very word this field carries.
+    nights = set()
+    for c in config.get('shiftCodes', []):
+        start = c.get('start') or ''
+        if start and start >= '12:00':
+            nights.add(c['code'])
+    order, oks = {}, {}
+    mine = {}
+    for a in (result.get('assignments') or []):
+        mine.setdefault(a['doctorId'], []).append((a['date'], a['code']))
+    for doc in doctors:
+        who = doc.get('id')
+        tail = tails.get(who)
+        if not tail:
+            continue
+        carried = 'evening' if (tail.get('code') in nights) else 'morning'
+        firsts = sorted(mine.get(who) or [])
+        opens = ('evening' if (firsts and firsts[0][1] in nights) else 'morning') \
+            if firsts else None
+        ok = (opens == carried) if opens else None
+        order[who] = {'carried': carried, 'opensWith': opens, 'ok': ok}
+        oks[who] = ok
+    if order:
+        out['familyOrder'] = order
+        out['familyOrderOk'] = oks
+    # A surplus is the arithmetic gap between the doctors' numbers and the posts the
+    # cover asks for. The live service reports it as planned and filled, and only
+    # when the department supplied somewhere to put it.
+    planned = max(0, (result.get('capacity') or 0) - (result.get('requirement') or 0))
+    unplaced = len(result.get('surplusUnplaced') or [])
+    out['surplusPlanned'] = planned
+    out['surplusFilled'] = max(0, planned - unplaced)
+    breaches, breached_by = _days_off_breaches(result.get('assignments'),
+                                               dates, rules.get('maxDaysOffInRow'))
+    out['maxDaysOffBreaches'] = breaches
+    out['maxDaysOffBreachedBy'] = breached_by
+    out['fixedBreaches'] = _fixed_breaches(config, out.get('fixedAssignments'))
+    return out
+
 def solve(config, year, month, time_limit=60.0, seed=None, carried_nights=None,
           cover_slack=False, numbers_hard=False, fixed=None, surplus=None,
-          overtime=None, attempts=None, previous_family=None, last_shift=None):
+          overtime=None, attempts=None, last_shift=None):
     """Solve a month, and search before calling it short (rule 51).
 
     A month that comes back with posts left empty has had one arrangement tried.
@@ -1756,6 +1890,7 @@ def solve(config, year, month, time_limit=60.0, seed=None, carried_nights=None,
     seed the month was actually built with is the one recorded in the result, so
     the month can be regenerated exactly.
     """
+    validate_config(config)
     dates = month_dates(year, month)
     # Rule 27: the head's pins are hard constraints like the days already
     # worked, and they arrive in a different field. One list, one validation.
@@ -1766,21 +1901,37 @@ def solve(config, year, month, time_limit=60.0, seed=None, carried_nights=None,
         fixed = pinned + list(fixed or [])
     capacity = month_capacity(config, year, month, dates)
     requirement = sum(len(day) for day in day_cover(config, year, month, dates))
-    max_attempts = 3 if attempts is None else max(1, attempts)
+    # Rule 74 clause 3: the search has a budget the department sets - two minutes
+    # or 200 attempts by default, whichever comes first - and it ends with the
+    # best month it found. The engine used a fixed three attempts and ignored both
+    # settings, so a department that widened or tightened its budget got the same
+    # three tries. The budget is a ceiling, never a promise: a month that finishes
+    # inside it is not slowed down to meet it.
+    budget_minutes = (config.get('rules') or {}).get('searchBudgetMinutes')
+    budget_attempts = (config.get('rules') or {}).get('searchBudgetAttempts')
+    ceiling = max(1, int(budget_attempts)) if budget_attempts else 3
+    max_attempts = min(max(1, int(attempts)), ceiling) if attempts is not None \
+        else ceiling
+    budget_seconds = float(budget_minutes) * 60 if budget_minutes else time_limit
+    started = time.time()
     base_seed = seed if seed is not None else year * 100 + month
     gap = max(0, requirement - capacity)
     best = None
     tried = []
     for attempt in range(max_attempts):
-        # The first arrangement gets the whole time limit; a retry gets a share, so
-        # a hard month cannot spend three full budgets looking for a better shape.
-        share = time_limit if attempt == 0 else max(5.0, time_limit / max_attempts)
+        # The first arrangement gets the whole budget; a retry gets a share of what
+        # is left, so a hard month cannot spend the budget three times over.
+        left = budget_seconds - (time.time() - started)
+        if attempt > 0 and left <= 0:
+            break
+        share = min(time_limit, left) if attempt == 0 else \
+            max(5.0, min(time_limit, left) / max_attempts)
         result = _solve_once(
             config, year, month, time_limit=share, seed=base_seed + attempt,
             carried_nights=carried_nights, cover_slack=cover_slack,
             numbers_hard=numbers_hard, fixed=fixed, surplus=surplus,
             last_shift=last_shift,
-            overtime=overtime, previous_family=previous_family)
+            overtime=overtime)
         relaxed_used = False
         if result.get('status') not in ('OPTIMAL', 'FEASIBLE'):
             # Rule 51: before a month is called impossible, let the posts it cannot
@@ -1789,14 +1940,11 @@ def solve(config, year, month, time_limit=60.0, seed=None, carried_nights=None,
                 config, year, month, time_limit=share, seed=base_seed + attempt,
                 carried_nights=carried_nights, cover_slack=cover_slack,
                 numbers_hard=numbers_hard, fixed=fixed, surplus=surplus,
-                overtime=overtime, allow_uncovered=True,
-                last_shift=last_shift,
-                previous_family=previous_family)
+                overtime=overtime, allow_uncovered=True, last_shift=last_shift)
             relaxed_used = relaxed is not result
             result = _better(relaxed, result)
         tried.append({'attempt': attempt + 1, 'seed': base_seed + attempt,
-                      'result': result, 'relaxed': relaxed_used,
-                      'edgeApplied': bool(last_shift)})
+                      'result': result, 'relaxed': relaxed_used})
         best = result if best is None else _better(result, best)
         # The search is for a month that is short for a reason a different
         # arrangement could fix. A month short by exactly its arithmetic gap
@@ -1809,7 +1957,12 @@ def solve(config, year, month, time_limit=60.0, seed=None, carried_nights=None,
         if (best.get('status') in ('OPTIMAL', 'FEASIBLE')
                 and (best.get('uncoveredCount') or 0) <= gap):
             break
-    # Rule 40: a search that cannot say what it tried is a search nobody can audit.
+    # Rule 40, in the document's own words: how many blocks a doctor works and how
+    # long each one is belongs to the department, and the app tries more than one
+    # and says which gave the fairest distribution. Rule 51 adds the other half:
+    # before a month is called short, the reasons must be tried and what blocked the
+    # solution must be named. So every arrangement carries its own numbers and the
+    # reason it was kept or refused, and the reason says which rule it answers to.
     # Every arrangement is listed with its own numbers and the reason it was kept or
     # refused, and a month that was never re-tried says why not.
     arrangements = []
@@ -1820,29 +1973,27 @@ def solve(config, year, month, time_limit=60.0, seed=None, carried_nights=None,
                  'status': result.get('status'),
                  'uncovered': result.get('uncoveredCount') or 0,
                  'objective': result.get('objective'),
-                 'edgeApplied': item.get('edgeApplied', False),
-                 'engineReason': result.get('reason'),
                  'accepted': accepted}
         if accepted:
             if len(tried) == 1:
                 if gap and (result.get('uncoveredCount') or 0) <= gap:
                     entry['reason'] = ('the only arrangement tried: the month is short '
                                        'by exactly its capacity gap, which no '
-                                       'arrangement can change')
+                                       'arrangement can change (rule 32)')
                 else:
-                    entry['reason'] = 'the only arrangement tried'
+                    entry['reason'] = 'the only arrangement tried (rule 51)'
             else:
-                entry['reason'] = f'the best of {len(tried)}'
+                entry['reason'] = f'the best of {len(tried)} (rule 40)'
         else:
             kept = best or {}
             if result.get('status') not in ('OPTIMAL', 'FEASIBLE'):
-                entry['reason'] = 'refused: the month could not be built'
+                entry['reason'] = 'refused: the month could not be built (rule 51)'
             elif (result.get('uncoveredCount') or 0) > (kept.get('uncoveredCount') or 0):
-                entry['reason'] = 'refused: more posts left empty'
+                entry['reason'] = 'refused: more posts left empty (rule 51)'
             elif (result.get('objective') or 0) > (kept.get('objective') or 0):
-                entry['reason'] = 'refused: a higher score for the same month'
+                entry['reason'] = 'refused: a higher score for the same month (rule 40)'
             else:
-                entry['reason'] = 'refused: no better than the month kept'
+                entry['reason'] = 'refused: no better than the month kept (rule 40)'
         if item['relaxed']:
             entry['relaxed'] = True
         arrangements.append(entry)
@@ -1850,6 +2001,13 @@ def solve(config, year, month, time_limit=60.0, seed=None, carried_nights=None,
         best['arrangements'] = arrangements
         best['arrangementsTried'] = len(arrangements)
         best['arrangementsRefused'] = sum(1 for a in arrangements if not a['accepted'])
+        if best.get('status') in ('OPTIMAL', 'FEASIBLE'):
+            breaches = validate_month(config, year, month, best,
+                                      last_shift=last_shift, surplus=surplus)
+            best['breaches'] = breaches
+            best['clean'] = not any(b['severity'] == 'hard' for b in breaches)
+            best.update(_contract_fields(config, year, month, best,
+                                         last_shift=last_shift))
     return best
 
 

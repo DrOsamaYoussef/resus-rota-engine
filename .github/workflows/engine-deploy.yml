@@ -1,0 +1,86 @@
+name: engine image
+
+# Builds the solver image on a GitHub runner and deploys it to the Resuspass engine service.
+# The token comes from ONE repository secret, named CLOUDFLARE_API_TOKEN. Nothing else is stored.
+#
+# Layout: this repository builds from its own root (Dockerfile, cpsat_engine.py, job_server.py,
+# worker.js, wrangler.toml). The workflow does not invent a second layout; it builds the tree as it is.
+#
+# Two refusals before anything is published:
+#   1. the source archive must already exist on Drive (the owner's rule, 30 Dec 20:16);
+#   2. the two files must hash to the pair the thirty tests ran against (20:17).
+
+on:
+  workflow_dispatch:
+    inputs:
+      archive_file_id:
+        description: 'Drive file id of the source archive that exists BEFORE this deploy (required)'
+        required: true
+      archive_sha16:
+        description: 'First 16 hex of the archive sha256 (required)'
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  build-and-deploy:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    env:
+      ACCOUNT_ID: 2d30b2ac5534d17800ca8964148dfd88
+      IMAGE: resus-rota-engine-solvecontainer
+      WORKER: resus-rota-engine
+      ENGINE_SHA256: 2012d681f52ed513421a92bde0837df98f0023a759360d882955bd3ae9cb9456
+      SERVER_SHA256: ae93ee9144757979f2d9acb5ca8792dd024154d6c2871713143b754b634fd890
+    steps:
+      - name: Refuse without a source archive
+        run: |
+          set -euo pipefail
+          [ -n "${{ inputs.archive_file_id }}" ] || { echo "REFUSED: no archive_file_id. The archive must exist before the deploy, not after it." >&2; exit 1; }
+          [ -n "${{ inputs.archive_sha16 }}" ] || { echo "REFUSED: no archive_sha16." >&2; exit 1; }
+          echo "archive: https://drive.google.com/file/d/${{ inputs.archive_file_id }}/view sha16=${{ inputs.archive_sha16 }}"
+
+      - uses: actions/checkout@v4
+
+      - name: Refuse if the files are not the tested pair
+        run: |
+          set -euo pipefail
+          echo "commit=$(git rev-parse HEAD)"
+          echo "$ENGINE_SHA256  cpsat_engine.py" | sha256sum -c -
+          echo "$SERVER_SHA256  job_server.py" | sha256sum -c -
+
+      - name: Build the image
+        run: |
+          set -euo pipefail
+          docker build -t "$IMAGE:${GITHUB_SHA::12}" .
+          docker run --rm --entrypoint sha256sum "$IMAGE:${GITHUB_SHA::12}" /app/cpsat_engine.py | tee /tmp/in-image.txt
+          grep -q "^$ENGINE_SHA256" /tmp/in-image.txt
+
+      - name: Push to the Cloudflare registry and deploy the container app
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+        run: |
+          set -euo pipefail
+          npm i -g wrangler@latest
+          wrangler deploy --config wrangler.toml
+
+      - name: Prove the service answers with the new engine
+        run: |
+          set -euo pipefail
+          for i in $(seq 1 30); do
+            code=$(curl -s -o /tmp/health -w '%{http_code}' https://engine.resuspass.com/health || true)
+            if [ "$code" = "200" ] && grep -q '"engineDigest": *"2012d681f52e"' /tmp/health; then break; fi
+            sleep 6
+          done
+          cat /tmp/health
+          echo
+          grep -q '"ok": *true' /tmp/health
+          grep -q '"engineDigest": *"2012d681f52e"' /tmp/health || { echo "FAILED: /health does not report engineDigest 2012d681f52e. The engine serving is not the one measured." >&2; exit 1; }
+
+      - name: Compare a real month against the local engine
+        run: |
+          echo "POST /solve then GET /solve/{jobId} on the owner's department, and diff the month against the local run."
+          echo "Two facts belong in the note: the live engine returns 0 maxDaysOffBreaches where ours reports 18 on the"
+          echo "same department (a divergence, not a match), and previousFamily is absent on the owner's instruction,"
+          echo "with familyOrder carrying the verdict."

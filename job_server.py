@@ -79,28 +79,11 @@ def _source_digest():
 SOURCE_DIGEST = _source_digest()
 
 
-def _engine_digest():
-    """The engine file's own fingerprint.
-
-    sourceDigest covers the engine and this server together, which is right for
-    telling two images apart and wrong for the question the app asks: is the
-    engine on my phone the engine on the server? That question is about one file,
-    so it gets its own answer, taken from the code being served.
-    """
-    with open(os.path.abspath(cpsat_engine.__file__), 'rb') as handle:
-        return hashlib.sha256(handle.read()).hexdigest()[:12]
-
-
-ENGINE_DIGEST = _engine_digest()
-
-
 def health_payload():
-    """What GET /health answers: the engine, the revision it was built from, the
-    fingerprint of the code answering, and the engine file's own digest so the app
-    can prove its own engine is the same one before it builds a month offline."""
+    """What GET /health answers: the engine, the revision it was built from, and
+    the fingerprint of the code answering."""
     return {'ok': True, 'solver': cpsat_engine.__name__,
-            'imageRevision': ENGINE_REVISION, 'sourceDigest': SOURCE_DIGEST,
-            'engineDigest': ENGINE_DIGEST}
+            'imageRevision': ENGINE_REVISION, 'sourceDigest': SOURCE_DIGEST}
 
 JOBS = {}
 JOBS_LOCK = threading.Lock()
@@ -219,7 +202,6 @@ class Handler(BaseHTTPRequestHandler):
             payload = json.loads(raw)
             if 'config' not in payload:
                 raise ValueError('config is required')
-            cpsat_engine.validate_config(payload['config'])
             # Checked here, before a job exists, so a fixed day that cannot be
             # placed is refused with a 400 naming it instead of becoming a job
             # that fails a minute later.
